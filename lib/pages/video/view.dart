@@ -1285,6 +1285,7 @@ class _VideoDetailPageVState extends State<VideoDetailPageV>
           return false;
         },
         onSkipSegment: videoDetailController.onSkipSegment,
+        onRefresh: videoDetailController.reloadVideo,
         child: child,
       );
     }

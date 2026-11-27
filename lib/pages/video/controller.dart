@@ -436,6 +436,8 @@ class VideoDetailController extends GetxController
           ? 1
           : 0,
     );
+
+    plPlayerController.onReload = reloadVideo;
   }
 
   Future<void> getMediaList({
@@ -739,6 +741,16 @@ class VideoDetailController extends GetxController
     }
 
     playerInit();
+  }
+
+  /// 重新获取播放地址并重新初始化播放器，保留当前进度
+  Future<void> reloadVideo() async {
+    if (isClosed) return;
+    playedTime =
+        plPlayerController.videoPlayerController?.state.position ?? playedTime;
+    _autoPlay.value = true;
+    SmartDialog.showToast('正在重载视频');
+    await queryVideoUrl(fromReset: true);
   }
 
   Future<void>? initPlayerIfNeeded(bool autoFullScreenFlag) {

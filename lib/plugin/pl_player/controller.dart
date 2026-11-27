@@ -751,6 +751,9 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
           _videoPlayerController!.state.playing) {
         await pause(notify: false);
       }
+      // 加载新资源不算从暂停中恢复
+      _cancelStallTimer();
+      _pausedAt = null;
 
       if (_playerCount == 0) {
         return;
@@ -969,6 +972,12 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     return null;
   }
 
+  /// 优先重新获取播放地址，避免复用已失效的链接
+  Future<void>? _reloadPlayer() {
+    final reload = isLive ? null : onReload;
+    return reload != null ? reload() : refreshPlayer();
+  }
+
   // 开始播放
   Future<void> _initializePlayer() async {
     if (_instance == null) return;
@@ -1150,7 +1159,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
                   '视频链接打开失败，重试中',
                   displayTime: const Duration(milliseconds: 500),
                 );
-                refreshPlayer();
+                _reloadPlayer();
               }
             }),
           );
@@ -1215,6 +1224,64 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     }
   }
 
+  /// 播放器卡住时的兜底重载（重新获取播放地址并重新初始化）
+  Future<void> Function()? onReload;
+
+  Timer? _stallTimer;
+  int _stallPosition = 0;
+  bool _isStallReloading = false;
+  DateTime? _pausedAt;
+  DateTime? _stallMonitorUntil;
+
+  void _startStallTimer() {
+    _stallTimer?.cancel();
+    _stallPosition = positionInMilliseconds;
+    _stallTimer = Timer(const Duration(seconds: 8), _checkStall);
+  }
+
+  void _cancelStallTimer() {
+    _stallTimer?.cancel();
+    _stallTimer = null;
+    _stallMonitorUntil = null;
+  }
+
+  /// 长时间暂停后 CDN 连接被断开时，mpv 可能停留在 playing 状态但不再推进，
+  /// 且不会触发可被处理的 error，这里做兜底检测并重新拉流
+  Future<void> _checkStall() async {
+    _stallTimer = null;
+    if (_playerCount == 0 ||
+        !playerStatus.isPlaying ||
+        (_videoPlayerController?.state.completed ?? false)) {
+      _stallMonitorUntil = null;
+      return;
+    }
+    if (positionInMilliseconds - _stallPosition >= 500) {
+      // 仍在正常推进，监控窗口内继续检测
+      if (_stallMonitorUntil != null &&
+          DateTime.now().isBefore(_stallMonitorUntil!)) {
+        _startStallTimer();
+      } else {
+        _stallMonitorUntil = null;
+      }
+      return;
+    }
+    if (_isStallReloading) return;
+    _isStallReloading = true;
+    try {
+      if (kDebugMode) {
+        debugPrint('player stalled at ${positionInMilliseconds}ms, reloading');
+      }
+      final future = _reloadPlayer();
+      if (future != null) {
+        await future;
+      }
+    } catch (e) {
+      if (kDebugMode) debugPrint('reload stalled player failed: $e');
+    } finally {
+      _isStallReloading = false;
+    }
+  }
+
   /// 播放视频
   Future<void> play({bool repeat = false, bool hideControls = true}) async {
     if (_playerCount == 0) return;
@@ -1230,10 +1297,20 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     audioSessionHandler?.setActive(true);
 
     playerStatus = .playing;
+    // 长时间暂停后恢复时检测是否卡住，避免影响正常加载
+    final pausedAt = _pausedAt;
+    _pausedAt = null;
+    if (pausedAt != null &&
+        DateTime.now().difference(pausedAt) >= const Duration(seconds: 10)) {
+      _stallMonitorUntil = DateTime.now().add(const Duration(minutes: 3));
+      _startStallTimer();
+    }
   }
 
   /// 暂停播放
   Future<void> pause({bool notify = true, bool isInterrupt = false}) async {
+    _cancelStallTimer();
+    _pausedAt = DateTime.now();
     await _videoPlayerController?.pause();
     playerStatus = .paused;
 
@@ -1669,6 +1746,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       IOSPipHelper.dispose();
     }
     _timer?.cancel();
+    _cancelStallTimer();
+    onReload = null;
     // _position.close();
     // _playerEventSubs?.cancel();
     // _sliderPosition.close();
