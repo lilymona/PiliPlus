@@ -77,6 +77,9 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   Player? _videoPlayerController;
   VideoController? _videoController;
 
+  /// 视频输出重建版本号，UI 依赖它重新绑定 [VideoController]
+  final RxInt videoControllerVersion = 0.obs;
+
   static PlPlayerController? _instance;
 
   PlayerStatus playerStatus = .paused;
@@ -694,6 +697,13 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   bool _processing = false;
   bool get processing => _processing;
 
+  bool _recreatePlayerOnNextSource = false;
+
+  /// 请求下一次 [setDataSource] 时重建原生播放器和视频输出
+  void requestPlayerRecreate() {
+    _recreatePlayerOnNextSource = true;
+  }
+
   // offline
   bool get isFileSource => dataSource is FileSource;
 
@@ -757,6 +767,10 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
       if (_playerCount == 0) {
         return;
+      }
+      if (_recreatePlayerOnNextSource) {
+        _recreatePlayerOnNextSource = false;
+        await _disposeNativePlayer();
       }
       // 配置Player 音轨、字幕等等
       await _createVideoController(dataSource, seekTo, volume, rotate);
@@ -877,6 +891,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         hwdec: hwdec,
       ),
     );
+    videoControllerVersion.value++;
 
     if (Platform.isAndroid) {
       // Avoid sizing the surface using mpv's idle window between media loads.
@@ -1186,6 +1201,16 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     _subscriptions?.forEach((e) => e.cancel());
     _subscriptions?.clear();
     _subscriptions = null;
+  }
+
+  /// 释放原生播放器，强制下一次初始化重建 Player/VideoController/纹理
+  Future<void> _disposeNativePlayer() async {
+    _removeListeners();
+    _stopWakeLockTimer();
+    final player = _videoPlayerController;
+    _videoPlayerController = null;
+    _videoController = null;
+    await player?.dispose();
   }
 
   /// 跳转至指定位置

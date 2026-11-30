@@ -122,7 +122,6 @@ class PLVideoPlayer extends StatefulWidget {
 class _PLVideoPlayerState extends State<PLVideoPlayer>
     with WidgetsBindingObserver, TickerProviderStateMixin {
   late AnimationController _animationController;
-  late VideoController videoController;
   late final CommonIntroController introController = widget.introController!;
   PgcIntroController get pgcController => introController as PgcIntroController;
   UgcIntroController get ugcController => introController as UgcIntroController;
@@ -264,7 +263,6 @@ class _PLVideoPlayerState extends State<PLVideoPlayer>
       vsync: this,
       duration: const Duration(milliseconds: 100),
     );
-    videoController = plPlayerController.videoController!;
 
     if (PlatformUtils.isMobile) {
       Future.microtask(() {
@@ -1345,14 +1343,17 @@ class _PLVideoPlayerState extends State<PLVideoPlayer>
           Positioned.fill(
             child: IgnorePointer(
               ignoring: !plPlayerController.enableDragSubtitle,
-              child: Obx(
-                () => SubtitleView(
-                  controller: videoController,
+              child: Obx(() {
+                plPlayerController.videoControllerVersion.value;
+                final controller = plPlayerController.videoController;
+                if (controller == null) return const SizedBox.shrink();
+                return SubtitleView(
+                  controller: controller,
                   configuration: plPlayerController.subtitleConfig.value,
                   enableDragSubtitle: plPlayerController.enableDragSubtitle,
                   onUpdatePadding: plPlayerController.onUpdatePadding,
-                ),
-              ),
+                );
+              }),
             ),
           ),
 
@@ -2023,6 +2024,9 @@ class _PLVideoPlayerState extends State<PLVideoPlayer>
             key: _videoKey,
             child: Obx(
               () {
+                final version = plPlayerController.videoControllerVersion.value;
+                final controller = plPlayerController.videoController;
+                if (controller == null) return const SizedBox.shrink();
                 final videoFit = plPlayerController.videoFit.value;
                 return Transform.flip(
                   flipX: plPlayerController.flipX.value,
@@ -2031,7 +2035,8 @@ class _PLVideoPlayerState extends State<PLVideoPlayer>
                     fit: videoFit.boxFit,
                     alignment: widget.alignment,
                     child: SimpleVideo(
-                      controller: plPlayerController.videoController!,
+                      key: ValueKey(version),
+                      controller: controller,
                       fill: widget.fill,
                       aspectRatio: videoFit.aspectRatio,
                     ),

@@ -745,10 +745,12 @@ class VideoDetailController extends GetxController
 
   /// 重新获取播放地址并重新初始化播放器，保留当前进度
   Future<void> reloadVideo() async {
-    if (isClosed) return;
+    if (isClosed || isQuerying) return;
     playedTime =
         plPlayerController.videoPlayerController?.state.position ?? playedTime;
     _autoPlay.value = true;
+    // 长时间暂停后原生视频输出可能已失效，强制重建 Player/VideoController
+    plPlayerController.requestPlayerRecreate();
     SmartDialog.showToast('正在重载视频');
     await queryVideoUrl(fromReset: true);
   }
