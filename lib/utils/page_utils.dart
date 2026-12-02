@@ -538,17 +538,26 @@ abstract final class PageUtils {
     if (!Platform.isMacOS) {
       return false;
     }
+    // 只做查询，不启动 IINA
     try {
       if (await canLaunchUrl(Uri.parse('iina://'))) {
         return true;
       }
     } catch (_) {}
-    try {
-      final res = await Process.run('open', ['-Ra', 'IINA']);
-      return res.exitCode == 0;
-    } catch (_) {
-      return false;
+    const appPaths = [
+      '/Applications/IINA.app',
+      '/Applications/IINA+.app',
+    ];
+    for (final path in appPaths) {
+      if (Directory(path).existsSync()) {
+        return true;
+      }
     }
+    final home = Platform.environment['HOME'];
+    if (home != null && Directory('$home/Applications/IINA.app').existsSync()) {
+      return true;
+    }
+    return false;
   }
 
   /// 播放直播回放（macOS 使用 IINA）
@@ -571,11 +580,8 @@ abstract final class PageUtils {
       SmartDialog.showToast('无法播放该回放');
       return;
     }
-    var showLoading = false;
     var success = false;
     try {
-      SmartDialog.showLoading(msg: '正在获取直播回放');
-      showLoading = true;
       final stream = await _getLiveReplayStream(
         mid: mid,
         liveKey: liveKey,
@@ -587,10 +593,6 @@ abstract final class PageUtils {
       }
     } catch (_) {
       // 获取流或唤起 IINA 失败
-    } finally {
-      if (showLoading) {
-        SmartDialog.dismiss();
-      }
     }
     if (!success) {
       SmartDialog.showToast('无法打开回放，请确认已安装 IINA');

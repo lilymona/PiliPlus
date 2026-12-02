@@ -879,6 +879,16 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
   Future<Player> _initPlayer() async {
     assert(_videoPlayerController == null);
+    final (player, controller) = await _createPlayerInstance();
+    assert(_videoController == null);
+    _videoController = controller;
+    videoControllerVersion.value++;
+    _startListeners(player);
+    return player;
+  }
+
+  /// 创建独立的 Player + VideoController（不注册监听、不切换当前实例）
+  Future<(Player, VideoController)> _createPlayerInstance() async {
     final opt = {
       'video-sync': Pref.videoSync,
       if (Platform.isAndroid) 'ao': Pref.audioOutput,
@@ -901,9 +911,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       PlatformUtils.isMobile ? Pref.playerVolume / 100 : volume.value,
     );
 
-    assert(_videoController == null);
-
-    _videoController = await VideoController.create(
+    final controller = await VideoController.create(
       player,
       configuration: VideoControllerConfiguration(
         enableHardwareAcceleration: hwdec != null,
@@ -911,7 +919,6 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         hwdec: hwdec,
       ),
     );
-    videoControllerVersion.value++;
 
     if (Platform.isAndroid) {
       // Avoid sizing the surface using mpv's idle window between media loads.
@@ -920,9 +927,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
     player.setMediaHeader(userAgent: BrowserUa.pc, referer: HttpString.baseUrl);
 
-    _startListeners(player);
-
-    return player;
+    return (player, controller);
   }
 
   late final buffer = Pref.initBuffer(_playbackSpeed.value);
@@ -956,15 +961,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       }
     }
 
-    final Map<String, String> extras = {
-      if (dataSource is FileSource)
-        'cache': 'no'
-      else if (isLive)
-        ...liveBuffer
-      else
-        ...buffer,
-      'video-rotate': ?rotate?.toString(),
-    };
+    final Map<String, String> extras = _buildPlayerExtras(dataSource, rotate);
 
     String video = dataSource.videoSource;
     if (dataSource.audioSource case final audio? when (audio.isNotEmpty)) {
@@ -993,6 +990,95 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       ),
       play: false,
     );
+  }
+
+  Map<String, String> _buildPlayerExtras(DataSource dataSource, int? rotate) => {
+    if (dataSource is FileSource)
+      'cache': 'no'
+    else if (isLive)
+      ...liveBuffer
+    else
+      ...buffer,
+    'video-rotate': ?rotate?.toString(),
+  };
+
+  /// 双实例换源：新实例先静音加载并播放，等首帧就绪后再整体切换纹理，
+  /// 旧实例在切换瞬间暂停、稍后释放，画面上不会出现黑帧。
+  Future<bool> preloadAndSwap({
+    required NetworkSource source,
+    Duration? duration,
+    Duration positionOffset = Duration.zero,
+    int? rotate,
+  }) async {
+    if (_playerCount == 0 || _processing) {
+      return false;
+    }
+    _processing = true;
+    _seekCheckTimer?.cancel();
+    _seekCheckTimer = null;
+    _seekCheckAttempts = 0;
+    lastSeekTarget = null;
+    _lastSeekAt = null;
+    _cancelStallTimer();
+    try {
+      final (newPlayer, newController) = await _createPlayerInstance();
+      await newPlayer.setVolume(0.0);
+      await newPlayer.setRate(playbackSpeed);
+      final extras = _buildPlayerExtras(source, rotate);
+      final video = source.videoSource;
+      await newPlayer.open(
+        Media(video, extras: extras.isEmpty ? null : extras),
+        play: true,
+      );
+      final ready = await _waitFirstFrame(newPlayer);
+      if (!ready || _playerCount == 0) {
+        await newPlayer.dispose();
+        return false;
+      }
+
+      final oldPlayer = _videoPlayerController;
+      _removeListeners();
+      _videoPlayerController = newPlayer;
+      _videoController = newController;
+      videoControllerVersion.value++;
+      this.positionOffset = positionOffset;
+      updateDuration(duration ?? positionOffset);
+      position.value = buffered.value = positionOffset.inSeconds;
+      dataStatus.value = .loaded;
+      _startListeners(newPlayer);
+      // 旧实例停止出声，等 UI 绑定新纹理后再释放
+      if (oldPlayer != null) {
+        oldPlayer.setVolume(0.0);
+        oldPlayer.pause();
+        Future.delayed(const Duration(milliseconds: 800), oldPlayer.dispose);
+      }
+      await setVolumeCapped(
+        newPlayer,
+        PlatformUtils.isMobile ? Pref.playerVolume / 100 : volume.value,
+      );
+      await play();
+      return true;
+    } catch (e) {
+      if (kDebugMode) debugPrint('preloadAndSwap failed: $e');
+      return false;
+    } finally {
+      _processing = false;
+    }
+  }
+
+  /// 等新实例解析出视频参数（首帧已可渲染）
+  Future<bool> _waitFirstFrame(NativePlayer player) async {
+    final deadline = DateTime.now().add(const Duration(seconds: 10));
+    while (DateTime.now().isBefore(deadline)) {
+      final width = int.tryParse(player.getProperty('video-params/w') ?? '');
+      if (width != null && width > 0) {
+        // 给解码器一点时间把首帧送进纹理
+        await Future.delayed(const Duration(milliseconds: 150));
+        return true;
+      }
+      await Future.delayed(const Duration(milliseconds: 100));
+    }
+    return false;
   }
 
   Future<void>? refreshPlayer([Duration? position]) {
