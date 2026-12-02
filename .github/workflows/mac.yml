@@ -13,7 +13,7 @@ on:
 jobs:
   build-mac-app:
     name: Release Mac
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -33,17 +33,6 @@ jobs:
       - name: Apply Patch
         shell: pwsh
         run: lib/scripts/patch.ps1 macOS
-
-      - name: Select Xcode 26.3
-        run: |
-          XCODE_APP=/Applications/Xcode_26.3.app
-          if [ ! -d "$XCODE_APP" ]; then
-            echo "Xcode 26.3 not found; available:"
-            ls -d /Applications/Xcode*.app
-            XCODE_APP=$(ls -d /Applications/Xcode_26.*.app | sort -V | tail -n 1)
-          fi
-          sudo xcode-select -s "$XCODE_APP"
-          xcodebuild -version
 
       - name: Build Mac
         run: flutter build macos --release --dart-define-from-file=pili_release.json --no-pub
