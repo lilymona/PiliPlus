@@ -1,11 +1,13 @@
 import 'dart:math';
 
+import 'package:PiliPlus/http/live.dart';
 import 'package:PiliPlus/http/loading_state.dart';
 import 'package:PiliPlus/http/member.dart';
 import 'package:PiliPlus/http/user.dart';
 import 'package:PiliPlus/http/video.dart';
 import 'package:PiliPlus/models/common/member/tab_type.dart';
 import 'package:PiliPlus/models/model_owner.dart';
+import 'package:PiliPlus/models_new/live/live_replay/data.dart';
 import 'package:PiliPlus/models_new/space/space/data.dart';
 import 'package:PiliPlus/models_new/space/space/elec.dart';
 import 'package:PiliPlus/models_new/space/space/live.dart';
@@ -116,6 +118,13 @@ class MemberController extends CommonDataController<SpaceData, SpaceData?>
       hasSeasonOrSeries = true;
     }
     tab2?.retainWhere((item) => MemberTabType.contains(item.param!));
+    if (hasLiveReplay && tab2 != null) {
+      final index = tab2!.indexWhere((item) => item.param == 'contribute');
+      tab2!.insert(
+        index == -1 ? tab2!.length : index + 1,
+        const SpaceTab2(title: '直播回放', param: 'liveReplay'),
+      );
+    }
     if (tab2?.isNotEmpty == true) {
       if (data.hasItem != true && tab2!.first.param == 'home') {
         // remove empty home tab
@@ -186,11 +195,20 @@ class MemberController extends CommonDataController<SpaceData, SpaceData?>
     return true;
   }
 
+  bool hasLiveReplay = false;
+
   @override
-  Future<LoadingState<SpaceData>> customGetData() => MemberHttp.space(
-    mid: mid,
-    fromViewAid: fromViewAid,
-  );
+  Future<LoadingState<SpaceData>> customGetData() async {
+    final results = await Future.wait<Object?>([
+      MemberHttp.space(mid: mid, fromViewAid: fromViewAid),
+      LiveHttp.getLiveReplayList(liveUid: mid, pageSize: 1),
+    ]);
+    final replay = results[1];
+    hasLiveReplay =
+        replay is Success<LiveReplayListData> &&
+        replay.response.replayInfo?.isNotEmpty == true;
+    return results[0] as LoadingState<SpaceData>;
+  }
 
   void blockUser(BuildContext context) {
     if (!account.isLogin) {

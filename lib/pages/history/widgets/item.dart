@@ -129,6 +129,20 @@ class HistoryItem extends StatelessWidget {
                         ],
                       ),
                     ),
+                  if (business == 'live' &&
+                      item.liveStatus != 1 &&
+                      item.authorMid != null)
+                    PopupMenuItem(
+                      onTap: () => PageUtils.toLiveReplay(item.authorMid),
+                      height: 38,
+                      child: const Row(
+                        children: [
+                          Icon(Icons.play_circle_outline, size: 16),
+                          SizedBox(width: 6),
+                          Text('观看回放', style: TextStyle(fontSize: 13)),
+                        ],
+                      ),
+                    ),
                   if (business != 'pgc' &&
                       item.badge != '番剧' &&
                       item.tagName?.contains('动画') != true &&

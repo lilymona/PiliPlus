@@ -331,6 +331,14 @@ abstract final class Api {
   static const String liveRoomDmToken =
       '${HttpString.liveBaseUrl}/xlive/web-room/v1/index/getDanmuInfo';
 
+  // 直播回放列表
+  static const String liveReplayList =
+      '${HttpString.liveBaseUrl}/xlive/web-room/v1/videoService/GetOtherSliceList';
+
+  // 直播回放流
+  static const String liveReplayStream =
+      '${HttpString.liveBaseUrl}/xlive/web-room/v1/videoService/GetUserSliceStream';
+
   // 用户信息 需要Wbi签名
   // https://api.bilibili.com/x/space/wbi/acc/info?mid=503427686&token=&platform=web&web_location=1550101&w_rid=d709892496ce93e3d94d6d37c95bde91&wts=1689301482
   static const String memberInfo = '/x/space/wbi/acc/info';

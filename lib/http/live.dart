@@ -21,6 +21,7 @@ import 'package:PiliPlus/models_new/live/live_info_by_user/data.dart';
 import 'package:PiliPlus/models_new/live/live_info_by_user/medal.dart';
 import 'package:PiliPlus/models_new/live/live_info_by_user/shield_user_list.dart';
 import 'package:PiliPlus/models_new/live/live_medal_wall/data.dart';
+import 'package:PiliPlus/models_new/live/live_replay/data.dart';
 import 'package:PiliPlus/models_new/live/live_room_info_h5/data.dart';
 import 'package:PiliPlus/models_new/live/live_room_play_info/data.dart';
 import 'package:PiliPlus/models_new/live/live_search/data.dart';
@@ -111,6 +112,63 @@ abstract final class LiveHttp {
     } else {
       return Error(res.data['message']);
     }
+  }
+
+  /// 获取某位主播的直播回放列表
+  /// [timeRange]: 1-近3天 2-近7天 3-近14天
+  static Future<LoadingState<LiveReplayListData>> getLiveReplayList({
+    required int liveUid,
+    int timeRange = 3,
+    int page = 1,
+    int pageSize = 20,
+  }) async {
+    final res = await Request().get(
+      Api.liveReplayList,
+      queryParameters: {
+        'live_uid': liveUid,
+        'time_range': timeRange,
+        'page': page,
+        'page_size': pageSize,
+        'web_location': '444.194',
+      },
+    );
+    if (res.data['code'] == 0) {
+      final data = res.data['data'];
+      return Success(
+        data is Map<String, dynamic>
+            ? LiveReplayListData.fromJson(data)
+            : LiveReplayListData(),
+      );
+    }
+    return Error(res.data['message'] ?? '获取直播回放失败');
+  }
+
+  /// 获取某一场直播回放的流地址（签名会过期，需要每次播放前重新获取）
+  static Future<LoadingState<LiveReplayStreamData>> getLiveReplayStream({
+    required int liveUid,
+    required String liveKey,
+    required int startTime,
+    required int endTime,
+  }) async {
+    final res = await Request().get(
+      Api.liveReplayStream,
+      queryParameters: {
+        'live_uid': liveUid,
+        'live_key': liveKey,
+        'start_time': startTime,
+        'end_time': endTime,
+        'web_location': '444.194',
+      },
+    );
+    if (res.data['code'] == 0) {
+      final data = res.data['data'];
+      return Success(
+        data is Map<String, dynamic>
+            ? LiveReplayStreamData.fromJson(data)
+            : LiveReplayStreamData(),
+      );
+    }
+    return Error(res.data['message'] ?? '获取直播回放流失败');
   }
 
   static Future<LoadingState<RoomInfoH5Data>> liveRoomInfoH5({

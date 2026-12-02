@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:math';
 
 import 'package:PiliPlus/common/widgets/fractionally_sized_box.dart';
@@ -5,12 +6,14 @@ import 'package:PiliPlus/common/widgets/image_viewer/gallery_viewer.dart';
 import 'package:PiliPlus/common/widgets/image_viewer/hero_dialog_route.dart';
 import 'package:PiliPlus/grpc/im.dart';
 import 'package:PiliPlus/http/dynamics.dart';
+import 'package:PiliPlus/http/live.dart';
 import 'package:PiliPlus/http/loading_state.dart';
 import 'package:PiliPlus/http/search.dart';
 import 'package:PiliPlus/http/video.dart';
 import 'package:PiliPlus/models/common/image_preview_type.dart';
 import 'package:PiliPlus/models/common/video/video_type.dart';
 import 'package:PiliPlus/models/dynamics/result.dart';
+import 'package:PiliPlus/models_new/live/live_replay/data.dart';
 import 'package:PiliPlus/models_new/pgc/pgc_info_model/episode.dart';
 import 'package:PiliPlus/models_new/video/video_detail/dimension.dart';
 import 'package:PiliPlus/pages/article/view.dart';
@@ -516,6 +519,93 @@ abstract final class PageUtils {
       off: off,
       preventDuplicates: off,
     );
+  }
+
+  /// 播放直播回放
+  ///
+  /// 传入 [liveKey]、[startTime]、[endTime] 时，在 macOS 上优先用本机 IINA
+  /// 直接播放；流地址每次播放前重新获取（签名会过期）。
+  /// IINA 不存在或取流失败时回退到原来的网页方式。
+  static Future<void> toLiveReplay(
+    int? mid, {
+    String? liveKey,
+    int? startTime,
+    int? endTime,
+  }) async {
+    if (mid == null) {
+      return;
+    }
+    if (Platform.isMacOS &&
+        liveKey != null &&
+        startTime != null &&
+        endTime != null) {
+      var showLoading = false;
+      try {
+        SmartDialog.showLoading(msg: '正在获取直播回放');
+        showLoading = true;
+        final stream = await _getLiveReplayStream(
+          mid: mid,
+          liveKey: liveKey,
+          startTime: startTime,
+          endTime: endTime,
+        );
+        if (stream != null && await _openWithIina(stream)) {
+          return;
+        }
+      } catch (_) {
+        // 忽略异常，回退网页
+      } finally {
+        if (showLoading) {
+          SmartDialog.dismiss();
+        }
+      }
+    }
+    _openLiveReplayPage(mid);
+  }
+
+  static Future<String?> _getLiveReplayStream({
+    required int mid,
+    required String liveKey,
+    required int startTime,
+    required int endTime,
+  }) async {
+    final res = await LiveHttp.getLiveReplayStream(
+      liveUid: mid,
+      liveKey: liveKey,
+      startTime: startTime,
+      endTime: endTime,
+    ).timeout(const Duration(seconds: 10));
+    if (res case Success(:final response)) {
+      return response.list
+          ?.firstWhereOrNull((e) => e.stream?.isNotEmpty == true)
+          ?.stream;
+    }
+    return null;
+  }
+
+  static Future<bool> _openWithIina(String url) async {
+    try {
+      return await launchUrl(
+        Uri(scheme: 'iina', host: 'weblink', queryParameters: {'url': url}),
+        mode: LaunchMode.externalApplication,
+      );
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static void _openLiveReplayPage(int mid) {
+    final url =
+        'https://live.bilibili.com/web-cut/replay-cut.html?anchor_Id=$mid';
+    if (Pref.openInBrowser) {
+      launchURL(url);
+    } else {
+      Get.toNamed(
+        '/webview',
+        parameters: {'url': url, 'uaType': 'pc'},
+        arguments: const {'inApp': true},
+      );
+    }
   }
 
   static Future<void>? toVideoPage({

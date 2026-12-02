@@ -30,6 +30,7 @@ import 'package:PiliPlus/pages/member_contribute/view.dart';
 import 'package:PiliPlus/pages/member_dynamics/view.dart';
 import 'package:PiliPlus/pages/member_favorite/view.dart';
 import 'package:PiliPlus/pages/member_home/view.dart';
+import 'package:PiliPlus/pages/member_live_replay/view.dart';
 import 'package:PiliPlus/pages/member_pgc/view.dart';
 import 'package:PiliPlus/pages/member_shop/view.dart';
 import 'package:PiliPlus/pages/member_video_web/archive/view.dart';
@@ -596,6 +597,10 @@ class _MemberPageState extends State<MemberPage> {
             initialIndex: _userController.contributeInitialIndex.value,
             mid: _mid,
           ),
+        ),
+        'liveReplay' => MemberLiveReplay(
+          heroTag: _heroTag,
+          mid: _mid,
         ),
         'bangumi' => MemberBangumi(
           heroTag: _heroTag,
