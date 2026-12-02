@@ -120,11 +120,7 @@ class MemberController extends CommonDataController<SpaceData, SpaceData?>
     }
     tab2?.retainWhere((item) => MemberTabType.contains(item.param!));
     if (hasLiveReplay && tab2 != null) {
-      final index = tab2!.indexWhere((item) => item.param == 'contribute');
-      tab2!.insert(
-        index == -1 ? tab2!.length : index + 1,
-        const SpaceTab2(title: '直播回放', param: 'liveReplay'),
-      );
+      tab2!.add(const SpaceTab2(title: '直播回放', param: 'liveReplay'));
     }
     if (tab2?.isNotEmpty == true) {
       if (data.hasItem != true && tab2!.first.param == 'home') {
