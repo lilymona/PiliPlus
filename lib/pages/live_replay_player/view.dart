@@ -3,6 +3,8 @@ import 'package:PiliPlus/common/widgets/image/network_img_layer.dart';
 import 'package:PiliPlus/http/live.dart';
 import 'package:PiliPlus/http/loading_state.dart';
 import 'package:PiliPlus/models_new/live/live_replay/data.dart';
+import 'package:PiliPlus/pages/video/widgets/header_control.dart'
+    show TimeBatteryMixin;
 import 'package:PiliPlus/plugin/pl_player/controller.dart';
 import 'package:PiliPlus/plugin/pl_player/models/data_source.dart';
 import 'package:PiliPlus/plugin/pl_player/view/view.dart';
@@ -38,6 +40,8 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
   bool _initialized = false;
   bool _loading = true;
   int _requestId = 0;
+
+  final _headerKey = GlobalKey<TimeBatteryMixin>();
 
   LiveReplayItem get _currentItem => widget.items[_currentIndex];
 
@@ -105,6 +109,12 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
             _initialized = true;
             _loading = false;
           });
+          // autoplay 依赖页面注册的 playCallBack，这里必须显式播放
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted && requestId == _requestId) {
+              _player.play();
+            }
+          });
           return;
         } catch (_) {
           // fall through
@@ -123,6 +133,21 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
     final colorScheme = Theme.of(context).colorScheme;
     return Scaffold(
       backgroundColor: Colors.black,
+      appBar: AppBar(
+        backgroundColor: Colors.black,
+        foregroundColor: Colors.white,
+        elevation: 0,
+        leading: IconButton(
+          tooltip: '返回',
+          onPressed: () => Get.back(),
+          icon: const Icon(Icons.arrow_back),
+        ),
+        title: Text(
+          _currentItem.title ?? '直播回放',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        ),
+      ),
       body: Row(
         children: [
           Expanded(
@@ -137,30 +162,20 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
                           maxHeight: constraints.maxHeight,
                           plPlayerController: _player,
                           headerControl: _ReplayHeader(
+                            key: _headerKey,
+                            plPlayerController: _player,
                             title: _currentItem.title ?? '',
                           ),
-                          bottomControl: Padding(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 12,
-                              vertical: 8,
-                            ),
-                            child: Row(
-                              children: [
-                                PlayOrPauseButton(
-                                  plPlayerController: _player,
-                                ),
-                                const SizedBox(width: 8),
-                                const Text(
-                                  '直播回放',
-                                  style: TextStyle(
-                                    color: Colors.white70,
-                                    fontSize: 12,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
+                          // 内置底部控制条依赖视频详情控制器，这里用页面外置控制条
+                          bottomControl: const SizedBox.shrink(),
                         ),
+                      ),
+                    if (_initialized)
+                      Positioned(
+                        left: 0,
+                        right: 0,
+                        bottom: 0,
+                        child: _ReplayControls(player: _player),
                       ),
                     if (_loading)
                       const Positioned.fill(
@@ -188,7 +203,7 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
             child: Material(
               color: colorScheme.surface,
               child: SafeArea(
-                top: true,
+                top: false,
                 bottom: false,
                 left: false,
                 right: false,
@@ -245,13 +260,36 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
   }
 }
 
-class _ReplayHeader extends StatelessWidget {
-  const _ReplayHeader({required this.title});
+class _ReplayHeader extends StatefulWidget {
+  const _ReplayHeader({
+    super.key,
+    required this.plPlayerController,
+    required this.title,
+  });
 
+  final PlPlayerController plPlayerController;
   final String title;
 
   @override
+  State<_ReplayHeader> createState() => _ReplayHeaderState();
+}
+
+class _ReplayHeaderState extends State<_ReplayHeader> with TimeBatteryMixin {
+  @override
+  late final plPlayerController = widget.plPlayerController;
+
+  @override
+  bool get horizontalScreen => true;
+
+  @override
+  bool get isFullScreen => plPlayerController.isFullScreen.value;
+
+  @override
+  bool get isPortrait => false;
+
+  @override
   Widget build(BuildContext context) {
+    showCurrTimeIfNeeded(isFullScreen);
     return Material(
       color: Colors.transparent,
       child: SafeArea(
@@ -264,7 +302,7 @@ class _ReplayHeader extends StatelessWidget {
             ),
             Expanded(
               child: Text(
-                title,
+                widget.title,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: const TextStyle(
@@ -274,6 +312,93 @@ class _ReplayHeader extends StatelessWidget {
               ),
             ),
             const SizedBox(width: 12),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// 常驻播放控制条：不依赖播放器内置的按需显示控制层
+class _ReplayControls extends StatefulWidget {
+  const _ReplayControls({required this.player});
+
+  final PlPlayerController player;
+
+  @override
+  State<_ReplayControls> createState() => _ReplayControlsState();
+}
+
+class _ReplayControlsState extends State<_ReplayControls> {
+  double? _dragValue;
+
+  @override
+  Widget build(BuildContext context) {
+    final player = widget.player;
+    return DecoratedBox(
+      decoration: const BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.bottomCenter,
+          end: Alignment.topCenter,
+          colors: [Color(0xCC000000), Colors.transparent],
+        ),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(8, 20, 12, 8),
+        child: Row(
+          children: [
+            PlayOrPauseButton(plPlayerController: player),
+            const SizedBox(width: 4),
+            Expanded(
+              child: Obx(() {
+                final duration = player.duration.value;
+                final max = duration > 0 ? duration.toDouble() : 1.0;
+                final position =
+                    _dragValue ??
+                    player.position.value.toDouble().clamp(0.0, max).toDouble();
+                return Row(
+                  children: [
+                    Expanded(
+                      child: SliderTheme(
+                        data: SliderTheme.of(context).copyWith(
+                          trackHeight: 2.5,
+                          thumbShape: const RoundSliderThumbShape(
+                            enabledThumbRadius: 6,
+                          ),
+                          overlayShape: const RoundSliderOverlayShape(
+                            overlayRadius: 12,
+                          ),
+                        ),
+                        child: Slider(
+                          value: position,
+                          max: max,
+                          onChanged: duration > 0
+                              ? (value) => setState(() => _dragValue = value)
+                              : null,
+                          onChangeEnd: duration > 0
+                              ? (value) {
+                                  setState(() => _dragValue = null);
+                                  player.seekTo(
+                                    Duration(seconds: value.round()),
+                                  );
+                                }
+                              : null,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    Text(
+                      '${DurationUtils.formatDuration(position.round())} / '
+                      '${DurationUtils.formatDuration(duration)}',
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 11,
+                      ),
+                    ),
+                  ],
+                );
+              }),
+            ),
           ],
         ),
       ),

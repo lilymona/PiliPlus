@@ -143,6 +143,49 @@ abstract final class LiveHttp {
     return Error(res.data['message'] ?? '获取直播回放失败');
   }
 
+  static final Map<int, bool> _replayAvailability = {};
+  static final Map<int, DateTime> _replayAvailabilityAt = {};
+  static final Set<int> _replayAvailabilityPending = {};
+  static const _replayAvailabilityTtl = Duration(minutes: 10);
+
+  /// 返回近 3 天是否有回放的缓存结果；未知时返回 null 并在后台查询
+  static bool? getCachedLiveReplayAvailability(int liveUid) {
+    final at = _replayAvailabilityAt[liveUid];
+    if (at != null &&
+        DateTime.now().difference(at) < _replayAvailabilityTtl) {
+      return _replayAvailability[liveUid] ?? false;
+    }
+    fetchLiveReplayAvailability(liveUid);
+    return null;
+  }
+
+  /// 预取「该 UP 是否有直播回放」，供菜单项按需显示
+  ///
+  /// 查询失败（含未登录）按没有回放处理，不向用户抛错。
+  static void fetchLiveReplayAvailability(int liveUid) {
+    final at = _replayAvailabilityAt[liveUid];
+    if (at != null &&
+        DateTime.now().difference(at) < _replayAvailabilityTtl) {
+      return;
+    }
+    if (!_replayAvailabilityPending.add(liveUid)) {
+      return;
+    }
+    getLiveReplayList(liveUid: liveUid, timeRange: 3, pageSize: 1)
+        .timeout(const Duration(seconds: 3))
+        .then((res) {
+          _replayAvailability[liveUid] =
+              res is Success<LiveReplayListData> &&
+              (res.response.replayInfo?.isNotEmpty ?? false);
+          _replayAvailabilityAt[liveUid] = DateTime.now();
+        })
+        .catchError((_) {
+          _replayAvailability[liveUid] = false;
+          _replayAvailabilityAt[liveUid] = DateTime.now();
+        })
+        .whenComplete(() => _replayAvailabilityPending.remove(liveUid));
+  }
+
   /// 获取某一场直播回放的流地址（签名会过期，需要每次播放前重新获取）
   static Future<LoadingState<LiveReplayStreamData>> getLiveReplayStream({
     required int liveUid,

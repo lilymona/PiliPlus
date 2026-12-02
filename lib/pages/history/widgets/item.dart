@@ -1,6 +1,7 @@
 import 'package:PiliPlus/common/style.dart';
 import 'package:PiliPlus/common/widgets/image/network_img_layer.dart';
 import 'package:PiliPlus/common/widgets/select_mask.dart';
+import 'package:PiliPlus/http/live.dart';
 import 'package:PiliPlus/http/search.dart';
 import 'package:PiliPlus/http/user.dart';
 import 'package:PiliPlus/models_new/history/list.dart';
@@ -34,6 +35,12 @@ class HistoryItem extends StatelessWidget {
     final hasDuration = item.hasDuration;
     final business = item.history.business;
     final enableMultiSelect = ctr.enableMultiSelect.value;
+    final authorMid = item.authorMid;
+    if (business == 'live' &&
+        item.liveStatus != 1 &&
+        authorMid != null) {
+      LiveHttp.fetchLiveReplayAvailability(authorMid);
+    }
 
     final onLongPress = enableMultiSelect
         ? null
@@ -131,7 +138,11 @@ class HistoryItem extends StatelessWidget {
                     ),
                   if (business == 'live' &&
                       item.liveStatus != 1 &&
-                      item.authorMid != null)
+                      item.authorMid != null &&
+                      (LiveHttp.getCachedLiveReplayAvailability(
+                            item.authorMid!,
+                          ) ??
+                          false))
                     PopupMenuItem(
                       onTap: () => PageUtils.toMemberLiveReplay(item.authorMid),
                       height: 38,
