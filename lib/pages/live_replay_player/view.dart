@@ -790,54 +790,54 @@ class _SidebarItem extends StatelessWidget {
             ? theme.colorScheme.primaryContainer.withValues(alpha: .35)
             : null,
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-        child: Row(
+        child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            ClipRRect(
-              borderRadius: Style.mdRadius,
-              child: SizedBox(
-                width: 120,
-                height: 68,
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    NetworkImgLayer(
-                      src: item.cover,
-                      width: 120,
-                      height: 68,
-                    ),
-                    if (item.duration != null && item.duration! > 0)
-                      Positioned(
-                        right: 4,
-                        bottom: 4,
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 4,
-                            vertical: 1,
-                          ),
-                          decoration: BoxDecoration(
-                            color: Colors.black54,
-                            borderRadius: BorderRadius.circular(4),
-                          ),
-                          child: Text(
-                            DurationUtils.formatDuration(item.duration),
-                            style: const TextStyle(
-                              fontSize: 10,
-                              color: Colors.white,
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                ClipRRect(
+                  borderRadius: Style.mdRadius,
+                  child: SizedBox(
+                    width: 120,
+                    height: 68,
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        NetworkImgLayer(
+                          src: item.cover,
+                          width: 120,
+                          height: 68,
+                        ),
+                        if (item.duration != null && item.duration! > 0)
+                          Positioned(
+                            right: 4,
+                            bottom: 4,
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 4,
+                                vertical: 1,
+                              ),
+                              decoration: BoxDecoration(
+                                color: Colors.black54,
+                                borderRadius: BorderRadius.circular(4),
+                              ),
+                              child: Text(
+                                DurationUtils.formatDuration(item.duration),
+                                style: const TextStyle(
+                                  fontSize: 10,
+                                  color: Colors.white,
+                                ),
+                              ),
                             ),
                           ),
-                        ),
-                      ),
-                  ],
+                      ],
+                    ),
+                  ),
                 ),
-              ),
-            ),
-            const SizedBox(width: 8),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
                     item.title ?? '',
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
@@ -846,50 +846,70 @@ class _SidebarItem extends StatelessWidget {
                       height: 1.35,
                     ),
                   ),
-                  const SizedBox(height: 4),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          item.liveTime == null
-                              ? ''
-                              : DateFormatUtils.longFormatD.format(
-                                  DateTime.fromMillisecondsSinceEpoch(
-                                    item.liveTime! * 1000,
-                                  ),
-                                ),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 11,
-                            color: theme.colorScheme.outline,
-                          ),
-                        ),
-                      ),
-                      GestureDetector(
-                        onTap: onIina,
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 4,
-                            vertical: 2,
-                          ),
-                          child: Text(
-                            '在IINA中播放',
-                            style: TextStyle(
-                              fontSize: 11,
-                              color: theme.colorScheme.primary,
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    item.liveTime == null
+                        ? ''
+                        : DateFormatUtils.longFormatD.format(
+                            DateTime.fromMillisecondsSinceEpoch(
+                              item.liveTime! * 1000,
                             ),
                           ),
-                        ),
-                      ),
-                    ],
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 11,
+                      color: theme.colorScheme.outline,
+                    ),
                   ),
-                ],
-              ),
+                ),
+                _IinaMenuButton(onPlay: onIina),
+              ],
             ),
           ],
         ),
       ),
+    );
+  }
+}
+
+/// 条目“更多”菜单：仅在安装了 IINA 时显示“在IINA中播放”
+class _IinaMenuButton extends StatelessWidget {
+  const _IinaMenuButton({required this.onPlay});
+
+  final VoidCallback onPlay;
+
+  @override
+  Widget build(BuildContext context) {
+    return FutureBuilder<bool>(
+      future: PageUtils.iinaInstalled,
+      builder: (context, snapshot) {
+        if (snapshot.data != true) {
+          return const SizedBox.shrink();
+        }
+        return PopupMenuButton<int>(
+          tooltip: '更多',
+          padding: EdgeInsets.zero,
+          onSelected: (_) => onPlay(),
+          itemBuilder: (_) => const [
+            PopupMenuItem(value: 0, child: Text('在IINA中播放')),
+          ],
+          child: Padding(
+            padding: const EdgeInsets.all(4),
+            child: Icon(
+              Icons.more_vert,
+              size: 16,
+              color: Theme.of(context).colorScheme.outline,
+            ),
+          ),
+        );
+      },
     );
   }
 }

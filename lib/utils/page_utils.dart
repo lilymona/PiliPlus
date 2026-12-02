@@ -529,6 +529,28 @@ abstract final class PageUtils {
     Get.toNamed('/member?mid=$mid&initTab=liveReplay');
   }
 
+  static Future<bool>? _iinaInstalled;
+
+  /// 是否安装了 IINA（结果缓存，用于决定菜单里是否显示“在IINA中播放”）
+  static Future<bool> get iinaInstalled => _iinaInstalled ??= _detectIina();
+
+  static Future<bool> _detectIina() async {
+    if (!Platform.isMacOS) {
+      return false;
+    }
+    try {
+      if (await canLaunchUrl(Uri.parse('iina://'))) {
+        return true;
+      }
+    } catch (_) {}
+    try {
+      final res = await Process.run('open', ['-Ra', 'IINA']);
+      return res.exitCode == 0;
+    } catch (_) {
+      return false;
+    }
+  }
+
   /// 播放直播回放（macOS 使用 IINA）
   ///
   /// 流地址每次播放前重新获取（签名会过期）。

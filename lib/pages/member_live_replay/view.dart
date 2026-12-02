@@ -241,22 +241,7 @@ class _ReplayCard extends StatelessWidget {
                             ),
                           ),
                         ),
-                        GestureDetector(
-                          onTap: onIina,
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 4,
-                              vertical: 2,
-                            ),
-                            child: Text(
-                              '在IINA中播放',
-                              style: TextStyle(
-                                fontSize: 11,
-                                color: theme.colorScheme.primary,
-                              ),
-                            ),
-                          ),
-                        ),
+                        _IinaMenuButton(onPlay: onIina),
                       ],
                     ),
                   ],
@@ -266,6 +251,41 @@ class _ReplayCard extends StatelessWidget {
           ],
         ),
       ),
+    );
+  }
+}
+
+/// 条目“更多”菜单：仅在安装了 IINA 时显示“在IINA中播放”
+class _IinaMenuButton extends StatelessWidget {
+  const _IinaMenuButton({required this.onPlay});
+
+  final VoidCallback onPlay;
+
+  @override
+  Widget build(BuildContext context) {
+    return FutureBuilder<bool>(
+      future: PageUtils.iinaInstalled,
+      builder: (context, snapshot) {
+        if (snapshot.data != true) {
+          return const SizedBox.shrink();
+        }
+        return PopupMenuButton<int>(
+          tooltip: '更多',
+          padding: EdgeInsets.zero,
+          onSelected: (_) => onPlay(),
+          itemBuilder: (_) => const [
+            PopupMenuItem(value: 0, child: Text('在IINA中播放')),
+          ],
+          child: Padding(
+            padding: const EdgeInsets.all(4),
+            child: Icon(
+              Icons.more_vert,
+              size: 16,
+              color: Theme.of(context).colorScheme.outline,
+            ),
+          ),
+        );
+      },
     );
   }
 }
