@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:ui' as ui;
 
 import 'package:PiliPlus/common/style.dart';
 import 'package:PiliPlus/common/widgets/flutter/pop_scope.dart';
@@ -60,6 +61,10 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
   bool _loading = true;
   bool _serverSeeking = false;
   Duration? _pendingSeek;
+  // 服务端换流期间用上一帧做过渡，避免短暂黑屏
+  ui.Image? _lastFrame;
+  bool _swappingSource = false;
+  Timer? _swapHideTimer;
   bool _showReplayList = false;
   int _requestId = 0;
 
@@ -123,6 +128,9 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
   void dispose() {
     _requestId++;
     _fullscreenSub?.cancel();
+    _swapHideTimer?.cancel();
+    _lastFrame?.dispose();
+    _lastFrame = null;
     _player.dispose();
     ReplayDebugLog.dispose();
     Get.delete<VideoDetailController>(tag: _heroTag);
@@ -402,6 +410,18 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
             'range=${streams.first.startTime}-${streams.last.endTime} '
             'offset=${offset.inSeconds}s',
           );
+          // 换流前抓一帧，换流期间盖在播放器上做过渡
+          ui.Image? frame;
+          try {
+            frame = await _player.videoPlayerController?.screenshot(
+              synchronized: false,
+            );
+          } catch (_) {}
+          if (!mounted || requestId != _requestId) {
+            frame?.dispose();
+            return;
+          }
+          _showSwapFrame(frame);
           await _player.setDataSource(
             NetworkSource(
               videoSource: _buildSource(streams),
@@ -436,6 +456,7 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
       ReplayDebugLog.write('server-seek exception=$e');
     } finally {
       _serverSeeking = false;
+      _scheduleHideSwapFrame();
     }
     if (!mounted || requestId != _requestId) {
       return;
@@ -451,6 +472,37 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
       // 服务端取流失败时退回本地跳转，至少不让进度条卡住
       await _player.seekToLocal(_nativeOf(position));
     }
+  }
+
+  /// 记录换流前的最后一帧，并显示过渡层
+  void _showSwapFrame(ui.Image? frame) {
+    _swapHideTimer?.cancel();
+    final old = _lastFrame;
+    _lastFrame = frame;
+    _swappingSource = true;
+    setState(() {});
+    if (old != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => old.dispose());
+    }
+  }
+
+  /// 给新流一点首帧时间再撤掉过渡层
+  void _scheduleHideSwapFrame() {
+    if (!_swappingSource) {
+      return;
+    }
+    _swapHideTimer?.cancel();
+    _swapHideTimer = Timer(const Duration(milliseconds: 500), () {
+      if (!mounted) {
+        return;
+      }
+      final frame = _lastFrame;
+      _lastFrame = null;
+      setState(() => _swappingSource = false);
+      if (frame != null) {
+        WidgetsBinding.instance.addPostFrameCallback((_) => frame.dispose());
+      }
+    });
   }
 
   /// 播放器卡顿或本地 seek 失败时，按目标位置重新取流
@@ -511,6 +563,34 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
                                   false,
                                   null,
                                 ),
+                              ),
+                            ),
+                          ),
+                        if (_swappingSource)
+                          Positioned.fill(
+                            child: IgnorePointer(
+                              child: Stack(
+                                fit: StackFit.expand,
+                                children: [
+                                  if (_lastFrame case final frame?)
+                                    RawImage(
+                                      image: frame,
+                                      fit: BoxFit.contain,
+                                    )
+                                  else
+                                    const ColoredBox(color: Colors.black54),
+                                  if (_lastFrame != null)
+                                    const ColoredBox(color: Colors.black26),
+                                  const Center(
+                                    child: SizedBox(
+                                      width: 26,
+                                      height: 26,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 2.4,
+                                      ),
+                                    ),
+                                  ),
+                                ],
                               ),
                             ),
                           ),
@@ -790,87 +870,91 @@ class _SidebarItem extends StatelessWidget {
             ? theme.colorScheme.primaryContainer.withValues(alpha: .35)
             : null,
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-        child: Column(
+        child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                ClipRRect(
-                  borderRadius: Style.mdRadius,
-                  child: SizedBox(
-                    width: 120,
-                    height: 68,
-                    child: Stack(
-                      fit: StackFit.expand,
-                      children: [
-                        NetworkImgLayer(
-                          src: item.cover,
-                          width: 120,
-                          height: 68,
-                        ),
-                        if (item.duration != null && item.duration! > 0)
-                          Positioned(
-                            right: 4,
-                            bottom: 4,
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 4,
-                                vertical: 1,
-                              ),
-                              decoration: BoxDecoration(
-                                color: Colors.black54,
-                                borderRadius: BorderRadius.circular(4),
-                              ),
-                              child: Text(
-                                DurationUtils.formatDuration(item.duration),
-                                style: const TextStyle(
-                                  fontSize: 10,
-                                  color: Colors.white,
-                                ),
-                              ),
+            ClipRRect(
+              borderRadius: Style.mdRadius,
+              child: SizedBox(
+                width: 120,
+                height: 68,
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    NetworkImgLayer(
+                      src: item.cover,
+                      width: 120,
+                      height: 68,
+                    ),
+                    if (item.duration != null && item.duration! > 0)
+                      Positioned(
+                        right: 4,
+                        bottom: 4,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 4,
+                            vertical: 1,
+                          ),
+                          decoration: BoxDecoration(
+                            color: Colors.black54,
+                            borderRadius: BorderRadius.circular(4),
+                          ),
+                          child: Text(
+                            DurationUtils.formatDuration(item.duration),
+                            style: const TextStyle(
+                              fontSize: 10,
+                              color: Colors.white,
                             ),
                           ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              // 与封面同高，标题在上、日期贴文字区域底部
+              child: SizedBox(
+                height: 68,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      item.title ?? '',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: theme.textTheme.bodyMedium!.fontSize,
+                        height: 1.35,
+                      ),
+                    ),
+                    const Spacer(),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            item.liveTime == null
+                                ? ''
+                                : DateFormatUtils.longFormatD.format(
+                                    DateTime.fromMillisecondsSinceEpoch(
+                                      item.liveTime! * 1000,
+                                    ),
+                                  ),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: theme.colorScheme.outline,
+                            ),
+                          ),
+                        ),
+                        _IinaMenuButton(onPlay: onIina),
                       ],
                     ),
-                  ),
+                  ],
                 ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    item.title ?? '',
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: theme.textTheme.bodyMedium!.fontSize,
-                      height: 1.35,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 6),
-            Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    item.liveTime == null
-                        ? ''
-                        : DateFormatUtils.longFormatD.format(
-                            DateTime.fromMillisecondsSinceEpoch(
-                              item.liveTime! * 1000,
-                            ),
-                          ),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 11,
-                      color: theme.colorScheme.outline,
-                    ),
-                  ),
-                ),
-                _IinaMenuButton(onPlay: onIina),
-              ],
+              ),
             ),
           ],
         ),

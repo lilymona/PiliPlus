@@ -1165,7 +1165,9 @@ class _PLVideoPlayerState extends State<PLVideoPlayer>
   void _onDoubleTapDown(TapDownDetails details) {
     switch (details.kind) {
       case ui.PointerDeviceKind.mouse when PlatformUtils.isDesktop:
-        plPlayerController.triggerFullScreen(status: !isFullScreen);
+        // 原生全屏过渡若在按下时启动，会吞掉本次抬起事件并让后续点击失效，
+        // 与鼠标中键/右键一致，延后到抬起后再切换
+        _pendingFullScreenToggle = (!isFullScreen, false);
       default:
         onDoubleTapDownMobile(details);
     }
