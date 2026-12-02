@@ -133,7 +133,7 @@ class HistoryItem extends StatelessWidget {
                       item.liveStatus != 1 &&
                       item.authorMid != null)
                     PopupMenuItem(
-                      onTap: () => PageUtils.toLiveReplay(item.authorMid),
+                      onTap: () => PageUtils.toMemberLiveReplay(item.authorMid),
                       height: 38,
                       child: const Row(
                         children: [

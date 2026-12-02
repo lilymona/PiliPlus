@@ -521,11 +521,18 @@ abstract final class PageUtils {
     );
   }
 
-  /// 播放直播回放
+  /// 打开 UP 主主页并选中「直播回放」标签
+  static void toMemberLiveReplay(int? mid) {
+    if (mid == null) {
+      return;
+    }
+    Get.toNamed('/member?mid=$mid&initTab=liveReplay');
+  }
+
+  /// 播放直播回放（macOS 使用 IINA）
   ///
-  /// 传入 [liveKey]、[startTime]、[endTime] 时，在 macOS 上优先用本机 IINA
-  /// 直接播放；流地址每次播放前重新获取（签名会过期）。
-  /// IINA 不存在或取流失败时回退到原来的网页方式。
+  /// 流地址每次播放前重新获取（签名会过期）。
+  /// 取流失败或 IINA 不可用时提示，不再回退网页。
   static Future<void> toLiveReplay(
     int? mid, {
     String? liveKey,
@@ -535,32 +542,37 @@ abstract final class PageUtils {
     if (mid == null) {
       return;
     }
-    if (Platform.isMacOS &&
-        liveKey != null &&
-        startTime != null &&
-        endTime != null) {
-      var showLoading = false;
-      try {
-        SmartDialog.showLoading(msg: '正在获取直播回放');
-        showLoading = true;
-        final stream = await _getLiveReplayStream(
-          mid: mid,
-          liveKey: liveKey,
-          startTime: startTime,
-          endTime: endTime,
-        );
-        if (stream != null && await _openWithIina(stream)) {
-          return;
-        }
-      } catch (_) {
-        // 忽略异常，回退网页
-      } finally {
-        if (showLoading) {
-          SmartDialog.dismiss();
-        }
+    if (!Platform.isMacOS ||
+        liveKey == null ||
+        startTime == null ||
+        endTime == null) {
+      SmartDialog.showToast('无法播放该回放');
+      return;
+    }
+    var showLoading = false;
+    var success = false;
+    try {
+      SmartDialog.showLoading(msg: '正在获取直播回放');
+      showLoading = true;
+      final stream = await _getLiveReplayStream(
+        mid: mid,
+        liveKey: liveKey,
+        startTime: startTime,
+        endTime: endTime,
+      );
+      if (stream != null) {
+        success = await _openWithIina(stream);
+      }
+    } catch (_) {
+      // 获取流或唤起 IINA 失败
+    } finally {
+      if (showLoading) {
+        SmartDialog.dismiss();
       }
     }
-    _openLiveReplayPage(mid);
+    if (!success) {
+      SmartDialog.showToast('无法打开回放，请确认已安装 IINA');
+    }
   }
 
   static Future<String?> _getLiveReplayStream({
@@ -591,20 +603,6 @@ abstract final class PageUtils {
       );
     } catch (_) {
       return false;
-    }
-  }
-
-  static void _openLiveReplayPage(int mid) {
-    final url =
-        'https://live.bilibili.com/web-cut/replay-cut.html?anchor_Id=$mid';
-    if (Pref.openInBrowser) {
-      launchURL(url);
-    } else {
-      Get.toNamed(
-        '/webview',
-        parameters: {'url': url, 'uaType': 'pc'},
-        arguments: const {'inApp': true},
-      );
     }
   }
 

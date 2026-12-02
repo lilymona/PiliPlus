@@ -65,6 +65,7 @@ class MemberController extends CommonDataController<SpaceData, SpaceData?>
   List<ReservationCardItem>? reserves;
 
   final fromViewAid = Get.parameters['from_view_aid'];
+  final String? initTab = Get.parameters['initTab'];
 
   final scrollKey = GlobalKey<ExtendedNestedScrollViewState>();
 
@@ -132,20 +133,31 @@ class MemberController extends CommonDataController<SpaceData, SpaceData?>
       }
       if (tab2!.isNotEmpty) {
         int initialIndex = -1;
-        MemberTabType memberTab = Pref.memberTab;
-        if (memberTab != MemberTabType.def) {
-          initialIndex = tab2!.indexWhere((item) {
-            return item.param == memberTab.name;
-          });
+        // 从观看记录/下拉菜单进入时，等回放列表加载完再选中直播回放标签
+        if (!_appliedInitTab &&
+            initTab == 'liveReplay' &&
+            hasLiveReplay) {
+          initialIndex = tab2!.indexWhere(
+            (item) => item.param == 'liveReplay',
+          );
         }
         if (initialIndex == -1) {
-          if (data.defaultTab == 'video') {
-            data.defaultTab = 'contribute';
+          MemberTabType memberTab = Pref.memberTab;
+          if (memberTab != MemberTabType.def) {
+            initialIndex = tab2!.indexWhere((item) {
+              return item.param == memberTab.name;
+            });
           }
-          initialIndex = tab2!.indexWhere((item) {
-            return item.param == data.defaultTab;
-          });
+          if (initialIndex == -1) {
+            if (data.defaultTab == 'video') {
+              data.defaultTab = 'contribute';
+            }
+            initialIndex = tab2!.indexWhere((item) {
+              return item.param == data.defaultTab;
+            });
+          }
         }
+        _appliedInitTab = true;
         tabs = tab2!
             .map(
               (item) => Tab(
@@ -196,6 +208,7 @@ class MemberController extends CommonDataController<SpaceData, SpaceData?>
   }
 
   bool hasLiveReplay = false;
+  bool _appliedInitTab = false;
 
   @override
   Future<LoadingState<SpaceData>> customGetData() async {

@@ -100,7 +100,7 @@ class VideoPopupMenu extends StatelessWidget {
                   _VideoCustomAction(
                     '观看回放',
                     const Icon(MdiIcons.playCircleOutline, size: 16),
-                    () => PageUtils.toLiveReplay(videoItem.owner.mid),
+                    () => PageUtils.toMemberLiveReplay(videoItem.owner.mid),
                   ),
                   _VideoCustomAction(
                     '不感兴趣',
