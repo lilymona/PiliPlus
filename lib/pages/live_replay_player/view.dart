@@ -61,10 +61,13 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
   bool _loading = true;
   bool _serverSeeking = false;
   Duration? _pendingSeek;
-  // 服务端换流期间用上一帧做过渡，避免短暂黑屏
-  ui.Image? _lastFrame;
+  // 服务端换流期间用最近缓存的一帧做过渡，避免短暂黑屏
   bool _swappingSource = false;
+  ui.Image? _cachedFrame;
+  bool _capturing = false;
   Timer? _swapHideTimer;
+  Timer? _frameTimer;
+  StreamSubscription<Duration>? _firstFrameSub;
   bool _showReplayList = false;
   int _requestId = 0;
 
@@ -119,6 +122,12 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
       }
     });
 
+    // 定期缓存最近一帧，换流时铺在播放器上避免黑屏
+    _frameTimer = Timer.periodic(
+      const Duration(seconds: 2),
+      (_) => _captureFrame(),
+    );
+
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _play(widget.initialIndex);
     });
@@ -128,9 +137,11 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
   void dispose() {
     _requestId++;
     _fullscreenSub?.cancel();
+    _firstFrameSub?.cancel();
     _swapHideTimer?.cancel();
-    _lastFrame?.dispose();
-    _lastFrame = null;
+    _frameTimer?.cancel();
+    _cachedFrame?.dispose();
+    _cachedFrame = null;
     _player.dispose();
     ReplayDebugLog.dispose();
     Get.delete<VideoDetailController>(tag: _heroTag);
@@ -156,6 +167,12 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
     final requestId = ++_requestId;
     _serverSeeking = false;
     _pendingSeek = null;
+    // 切回放后旧帧不再代表当前内容
+    final oldFrame = _cachedFrame;
+    _cachedFrame = null;
+    if (oldFrame != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => oldFrame.dispose());
+    }
     setState(() {
       _currentIndex = index;
       _loading = true;
@@ -385,6 +402,7 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
     final requestId = _requestId;
     _serverSeeking = true;
     var loaded = false;
+    var watching = false;
     ReplayDebugLog.write(
       'server-seek sessionTime=$sessionTime end=$sessionEnd '
       'pos=${position.inSeconds}s offset=${_positionOffset.inSeconds}s',
@@ -410,18 +428,8 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
             'range=${streams.first.startTime}-${streams.last.endTime} '
             'offset=${offset.inSeconds}s',
           );
-          // 换流前抓一帧，换流期间盖在播放器上做过渡
-          ui.Image? frame;
-          try {
-            frame = await _player.videoPlayerController?.screenshot(
-              synchronized: false,
-            );
-          } catch (_) {}
-          if (!mounted || requestId != _requestId) {
-            frame?.dispose();
-            return;
-          }
-          _showSwapFrame(frame);
+          // 换流期间用缓存的最近一帧做过渡，避免画面变黑
+          _startSwapTransition();
           await _player.setDataSource(
             NetworkSource(
               videoSource: _buildSource(streams),
@@ -438,6 +446,8 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
           }
           _positionOffset = offset;
           loaded = true;
+          _watchFirstFrame();
+          watching = true;
           ReplayDebugLog.write(
             ReplayDebugLog.snapshot(_player, 'server-seek-loaded'),
           );
@@ -456,7 +466,9 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
       ReplayDebugLog.write('server-seek exception=$e');
     } finally {
       _serverSeeking = false;
-      _scheduleHideSwapFrame();
+      if (!watching) {
+        _hideSwapFrame();
+      }
     }
     if (!mounted || requestId != _requestId) {
       return;
@@ -474,35 +486,142 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
     }
   }
 
-  /// 记录换流前的最后一帧，并显示过渡层
-  void _showSwapFrame(ui.Image? frame) {
-    _swapHideTimer?.cancel();
-    final old = _lastFrame;
-    _lastFrame = frame;
-    _swappingSource = true;
-    setState(() {});
-    if (old != null) {
-      WidgetsBinding.instance.addPostFrameCallback((_) => old.dispose());
+  /// 播放中定期缓存最近一帧（mpv 截图），供换流过渡使用
+  Future<void> _captureFrame() async {
+    if (_capturing || _swappingSource || !_initialized) {
+      return;
+    }
+    final player = _player.videoPlayerController;
+    if (player == null || !player.state.playing || player.state.buffering) {
+      return;
+    }
+    _capturing = true;
+    try {
+      final frame = await player.screenshot(synchronized: false);
+      if (frame == null) {
+        return;
+      }
+      if (!await _isFrameValid(frame)) {
+        // 全黑/全透明帧丢弃，保留上一张有效帧
+        frame.dispose();
+        return;
+      }
+      final old = _cachedFrame;
+      _cachedFrame = frame;
+      old?.dispose();
+    } catch (_) {
+      // 截图失败保留上一张缓存帧
+    } finally {
+      _capturing = false;
     }
   }
 
-  /// 给新流一点首帧时间再撤掉过渡层
-  void _scheduleHideSwapFrame() {
-    if (!_swappingSource) {
-      return;
-    }
-    _swapHideTimer?.cancel();
-    _swapHideTimer = Timer(const Duration(milliseconds: 500), () {
-      if (!mounted) {
-        return;
+  /// 粗采样判断截图是否有效（全黑或全透明视为无效）
+  Future<bool> _isFrameValid(ui.Image frame) async {
+    try {
+      final data = await frame.toByteData(format: ui.ImageByteFormat.rawRgba);
+      if (data == null) {
+        return true;
       }
-      final frame = _lastFrame;
-      _lastFrame = null;
-      setState(() => _swappingSource = false);
-      if (frame != null) {
-        WidgetsBinding.instance.addPostFrameCallback((_) => frame.dispose());
+      final bytes = data.buffer.asUint8List();
+      final pixels = bytes.length ~/ 4;
+      if (pixels == 0) {
+        return false;
+      }
+      final step = pixels > 4096 ? pixels ~/ 4096 : 1;
+      var luminance = 0;
+      var samples = 0;
+      var opaque = 0;
+      for (var i = 0; i < pixels; i += step) {
+        final offset = i * 4;
+        final a = bytes[offset + 3];
+        luminance +=
+            (bytes[offset] * 299 +
+                bytes[offset + 1] * 587 +
+                bytes[offset + 2] * 114) ~/
+            1000;
+        samples++;
+        if (a > 8) {
+          opaque++;
+        }
+      }
+      if (samples == 0) {
+        return false;
+      }
+      return opaque / samples > 0.5 && luminance / samples > 6;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  /// 换流开始：盖上缓存的最近一帧
+  void _startSwapTransition() {
+    _swapHideTimer?.cancel();
+    _firstFrameSub?.cancel();
+    _swappingSource = true;
+    setState(() {});
+  }
+
+  /// 等新流位置开始推进（首帧出来）再撤掉过渡层
+  void _watchFirstFrame() {
+    _firstFrameSub?.cancel();
+    final stream = _player.videoPlayerController?.stream.position;
+    _firstFrameSub = stream?.listen((position) {
+      if (position > Duration.zero) {
+        _hideSwapFrame();
       }
     });
+    _swapHideTimer?.cancel();
+    // 兜底，避免异常情况下过渡层一直盖着
+    _swapHideTimer = Timer(const Duration(seconds: 20), _hideSwapFrame);
+  }
+
+  void _hideSwapFrame() {
+    _firstFrameSub?.cancel();
+    _firstFrameSub = null;
+    _swapHideTimer?.cancel();
+    _swapHideTimer = null;
+    if (!mounted || !_swappingSource) {
+      return;
+    }
+    setState(() => _swappingSource = false);
+  }
+
+  /// 换流过渡层：最近缓存帧 > 封面 > 纯色遮罩
+  Widget _buildSwapOverlay() {
+    final frame = _cachedFrame;
+    final cover = _currentItem.cover;
+    Widget backdrop;
+    if (frame != null) {
+      backdrop = RawImage(image: frame, fit: BoxFit.cover);
+    } else if (cover != null && cover.isNotEmpty) {
+      backdrop = NetworkImgLayer(
+        src: cover,
+        width: double.infinity,
+        height: double.infinity,
+        fit: BoxFit.cover,
+      );
+    } else {
+      backdrop = const ColoredBox(color: Colors.black54);
+    }
+    return Positioned.fill(
+      child: IgnorePointer(
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            backdrop,
+            const ColoredBox(color: Colors.black26),
+            const Center(
+              child: SizedBox(
+                width: 26,
+                height: 26,
+                child: CircularProgressIndicator(strokeWidth: 2.4),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   /// 播放器卡顿或本地 seek 失败时，按目标位置重新取流
@@ -536,7 +655,7 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
                 left: 0,
                 top: 0,
                 bottom: 0,
-                right: isFullScreen ? 0 : 360,
+                right: isFullScreen ? 0 : 300,
                 child: LayoutBuilder(
                   builder: (context, constraints) {
                     return Stack(
@@ -566,34 +685,7 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
                               ),
                             ),
                           ),
-                        if (_swappingSource)
-                          Positioned.fill(
-                            child: IgnorePointer(
-                              child: Stack(
-                                fit: StackFit.expand,
-                                children: [
-                                  if (_lastFrame case final frame?)
-                                    RawImage(
-                                      image: frame,
-                                      fit: BoxFit.contain,
-                                    )
-                                  else
-                                    const ColoredBox(color: Colors.black54),
-                                  if (_lastFrame != null)
-                                    const ColoredBox(color: Colors.black26),
-                                  const Center(
-                                    child: SizedBox(
-                                      width: 26,
-                                      height: 26,
-                                      child: CircularProgressIndicator(
-                                        strokeWidth: 2.4,
-                                      ),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
+                        if (_swappingSource) _buildSwapOverlay(),
                         if (_loading)
                           const Positioned.fill(
                             child: ColoredBox(
@@ -639,7 +731,7 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
                   right: 0,
                   top: 0,
                   bottom: 0,
-                  width: 360,
+                  width: 300,
                   child: _buildSidebar(
                     context,
                     colorScheme,
