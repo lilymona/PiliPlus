@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:PiliPlus/common/style.dart';
+import 'package:PiliPlus/common/widgets/flutter/pop_scope.dart';
 import 'package:PiliPlus/common/widgets/image/network_img_layer.dart';
 import 'package:PiliPlus/http/live.dart';
 import 'package:PiliPlus/http/loading_state.dart';
@@ -20,7 +22,6 @@ import 'package:PiliPlus/plugin/pl_player/view/view.dart';
 import 'package:PiliPlus/utils/date_utils.dart';
 import 'package:PiliPlus/utils/duration_utils.dart';
 import 'package:PiliPlus/utils/page_utils.dart';
-import 'package:collection/collection.dart';
 import 'package:flutter_smart_dialog/flutter_smart_dialog.dart';
 import 'package:get/get.dart';
 import 'package:material_ui/material_ui.dart';
@@ -48,10 +49,13 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
   late final PlPlayerController _player;
   late final _ReplayIntroController _introController;
   StreamSubscription<bool>? _seekSub;
+  StreamSubscription<bool>? _fullscreenSub;
 
   late int _currentIndex;
   bool _initialized = false;
   bool _loading = true;
+  bool _reloading = false;
+  bool _showReplayList = false;
   int _requestId = 0;
 
   final _headerKey = GlobalKey<TimeBatteryMixin>();
@@ -85,18 +89,25 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
     );
 
     _player = _videoDetailController.plPlayerController;
-    // 回放流由本页每次重新获取，不交给视频详情页的重载逻辑
-    _player.onReload = null;
+    // 卡顿/seek 失败时重新取签名流并按目标位置 loadfile
+    _player.onReload = _reloadAt;
     _introController = _ReplayIntroController();
 
-    // 普通视频页的 seek 不强制恢复播放；回放拖动结束后显式续播
+    // 普通视频页的 seek 不强制恢复播放；回放拖动结束后稍等 seek 落地再续播
     _seekSub = _player.isSeeking.listen((seeking) {
       if (!seeking && _initialized) {
-        Future.microtask(() {
+        Future.delayed(const Duration(milliseconds: 300), () {
           if (mounted) {
             _player.play();
           }
         });
+      }
+    });
+
+    // 退出全屏时收起选集浮层，下次全屏默认隐藏
+    _fullscreenSub = _player.isFullScreen.listen((fullscreen) {
+      if (!fullscreen && _showReplayList && mounted) {
+        setState(() => _showReplayList = false);
       }
     });
 
@@ -109,6 +120,7 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
   void dispose() {
     _requestId++;
     _seekSub?.cancel();
+    _fullscreenSub?.cancel();
     _player.dispose();
     Get.delete<VideoDetailController>(tag: _heroTag);
     super.dispose();
@@ -141,19 +153,16 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
       return;
     }
     if (res case Success(:final response)) {
-      final stream = response.list
-          ?.where((e) => e.stream?.isNotEmpty == true)
-          .firstOrNull
-          ?.stream;
-      if (stream != null && stream.isNotEmpty) {
+      final streams = _streamsOf(response.list);
+      if (streams.isNotEmpty) {
         try {
           await _player.setDataSource(
-            NetworkSource(videoSource: stream, audioSource: null),
+            NetworkSource(
+              videoSource: _buildSource(streams),
+              audioSource: null,
+            ),
             autoplay: false,
-            // HLS 的 duration 不总是可靠，优先使用接口返回的时长
-            duration: (item.duration != null && item.duration! > 0)
-                ? Duration(seconds: item.duration!)
-                : null,
+            duration: _timelineDuration(streams, item),
             isVertical: false,
             autoFullScreenFlag: false,
           );
@@ -163,6 +172,7 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
           setState(() {
             _initialized = true;
             _loading = false;
+            _showReplayList = false;
           });
           await _player.play();
           return;
@@ -178,127 +188,279 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
     SmartDialog.showToast('获取回放流失败，请稍后重试');
   }
 
+  List<LiveReplayStream> _streamsOf(List<LiveReplayStream>? list) {
+    final byRange = <String, LiveReplayStream>{};
+    for (final e in list ?? const <LiveReplayStream>[]) {
+      if (e.stream?.isEmpty != false) {
+        continue;
+      }
+      final key = (e.startTime != null && e.endTime != null)
+          ? '${e.startTime}-${e.endTime}'
+          : e.stream!;
+      final old = byRange[key];
+      // 同一时间段可能有多种流，优先 HLS 网关
+      if (old == null || (e.type == 2 && old.type != 2)) {
+        byRange[key] = e;
+      }
+    }
+    final streams = byRange.values.toList()
+      ..sort((a, b) => (a.startTime ?? 0).compareTo(b.startTime ?? 0));
+    return streams;
+  }
+
+  /// 一场回放可能被切成多段（每段有独立的起止时间）。
+  /// 单段直接播放；多段用 mpv EDL 顺序拼接，保证整场都在同一条时间轴上。
+  String _buildSource(List<LiveReplayStream> streams) {
+    if (streams.length == 1) {
+      return streams.first.stream!;
+    }
+    final entries = <String>[];
+    for (final s in streams) {
+      final url = s.stream!;
+      entries.add('%${utf8.encode(url).length}%$url');
+    }
+    return 'edl://!no_chapters;${entries.join(';')}';
+  }
+
+  /// 回放的真实可播放时长是各片段时长之和，而不是开播到关播的跨度
+  Duration? _timelineDuration(
+    List<LiveReplayStream> streams,
+    LiveReplayItem item,
+  ) {
+    var seconds = 0;
+    for (final s in streams) {
+      final start = s.startTime;
+      final end = s.endTime;
+      if (start != null && end != null && end > start) {
+        seconds += end - start;
+      }
+    }
+    if (seconds > 0) {
+      return Duration(seconds: seconds);
+    }
+    if (item.duration != null && item.duration! > 0) {
+      return Duration(seconds: item.duration!);
+    }
+    return null;
+  }
+
+  /// 播放器卡顿或 seek 失败时重新拉流，保证过期签名/断流后能继续
+  Future<void> _reloadAt(Duration? position) async {
+    if (!mounted || _reloading) {
+      return;
+    }
+    final item = _currentItem;
+    final liveKey = item.liveKey;
+    final startTime = item.startTime;
+    final endTime = item.endTime;
+    if (liveKey == null || startTime == null || endTime == null) {
+      return;
+    }
+    _reloading = true;
+    try {
+      final res = await LiveHttp.getLiveReplayStream(
+        liveUid: widget.mid,
+        liveKey: liveKey,
+        startTime: startTime,
+        endTime: endTime,
+      );
+      if (!mounted) {
+        return;
+      }
+      if (res case Success(:final response)) {
+        final streams = _streamsOf(response.list);
+        if (streams.isNotEmpty) {
+          await _player.setDataSource(
+            NetworkSource(
+              videoSource: _buildSource(streams),
+              audioSource: null,
+            ),
+            seekTo: position,
+            autoplay: false,
+            duration: _timelineDuration(streams, item),
+            isVertical: false,
+            autoFullScreenFlag: false,
+          );
+          if (mounted) {
+            await _player.play();
+          }
+        }
+      }
+    } catch (_) {
+      // 重载失败保持当前播放状态，避免打断
+    } finally {
+      _reloading = false;
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
-    return Scaffold(
-      backgroundColor: Colors.black,
-      body: Row(
-        children: [
-          Expanded(
-            child: LayoutBuilder(
-              builder: (context, constraints) {
-                return Stack(
-                  children: [
-                    if (_initialized)
-                      Positioned.fill(
-                        child: PLVideoPlayer(
-                          maxWidth: constraints.maxWidth,
-                          maxHeight: constraints.maxHeight,
-                          plPlayerController: _player,
-                          videoDetailController: _videoDetailController,
-                          introController: _introController,
-                          headerControl: _ReplayHeader(
-                            key: _headerKey,
-                            plPlayerController: _player,
-                            title: _currentItem.title ?? '',
-                          ),
-                        ),
-                      ),
-                    if (_loading)
-                      const Positioned.fill(
-                        child: ColoredBox(
-                          color: Colors.black45,
-                          child: Center(child: CircularProgressIndicator()),
-                        ),
-                      ),
-                    if (!_initialized && !_loading)
-                      Positioned.fill(
-                        child: Center(
-                          child: TextButton(
-                            onPressed: () => _play(_currentIndex),
-                            child: const Text('重试'),
-                          ),
-                        ),
-                      ),
-                    // 首帧未就绪时控制层还不存在，保留一个临时返回入口
-                    if (!_initialized)
-                      Positioned(
-                        left: 8,
-                        top: 8,
-                        child: SafeArea(
-                          child: IconButton(
-                            tooltip: '返回',
-                            onPressed: () => Get.back(),
-                            icon: const Icon(
-                              Icons.arrow_back,
-                              color: Colors.white,
+    return Obx(() {
+      final isFullScreen = _player.isFullScreen.value;
+      return popScope(
+        canPop: !isFullScreen,
+        onPopInvokedWithResult: _player.onPopInvokedWithResult,
+        child: Scaffold(
+          backgroundColor: Colors.black,
+          body: Stack(
+            children: [
+              Positioned(
+                left: 0,
+                top: 0,
+                bottom: 0,
+                right: isFullScreen ? 0 : 360,
+                child: LayoutBuilder(
+                  builder: (context, constraints) {
+                    return Stack(
+                      children: [
+                        if (_initialized)
+                          Positioned.fill(
+                            child: PLVideoPlayer(
+                              maxWidth: constraints.maxWidth,
+                              maxHeight: constraints.maxHeight,
+                              plPlayerController: _player,
+                              videoDetailController: _videoDetailController,
+                              introController: _introController,
+                              forceShowEpisodes: true,
+                              showEpisodes: ({required type, episodeType}) {
+                                setState(
+                                  () => _showReplayList = !_showReplayList,
+                                );
+                              },
+                              headerControl: _ReplayHeader(
+                                key: _headerKey,
+                                plPlayerController: _player,
+                                title: _currentItem.title ?? '',
+                                onBack: () => _player.onPopInvokedWithResult(
+                                  false,
+                                  null,
+                                ),
+                              ),
                             ),
                           ),
-                        ),
-                      ),
-                  ],
-                );
-              },
-            ),
-          ),
-          SizedBox(
-            width: 360,
-            child: Material(
-              color: colorScheme.surface,
-              child: SafeArea(
-                top: true,
-                bottom: false,
-                left: false,
-                right: false,
-                child: Column(
-                  children: [
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 14, 16, 10),
-                      child: Row(
-                        children: [
-                          Text(
-                            '直播回放',
-                            style: Theme.of(context).textTheme.titleMedium,
-                          ),
-                          const Spacer(),
-                          Text(
-                            '${widget.items.length} 场',
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: colorScheme.outline,
+                        if (_loading)
+                          const Positioned.fill(
+                            child: ColoredBox(
+                              color: Colors.black45,
+                              child: Center(
+                                child: CircularProgressIndicator(),
+                              ),
                             ),
                           ),
-                        ],
-                      ),
-                    ),
-                    const Divider(height: 1),
-                    Expanded(
-                      child: ListView.separated(
-                        itemCount: widget.items.length,
-                        separatorBuilder: (_, __) => const Divider(height: 1),
-                        itemBuilder: (context, index) {
-                          final item = widget.items[index];
-                          return _SidebarItem(
-                            item: item,
-                            selected: index == _currentIndex,
-                            onTap: () => _play(index),
-                            onIina: () => PageUtils.toLiveReplay(
-                              widget.mid,
-                              liveKey: item.liveKey,
-                              startTime: item.startTime,
-                              endTime: item.endTime,
+                        if (!_initialized && !_loading)
+                          Positioned.fill(
+                            child: Center(
+                              child: TextButton(
+                                onPressed: () => _play(_currentIndex),
+                                child: const Text('重试'),
+                              ),
                             ),
-                          );
-                        },
-                      ),
-                    ),
-                  ],
+                          ),
+                        // 首帧未就绪时控制层还不存在，保留一个临时返回入口
+                        if (!_initialized)
+                          Positioned(
+                            left: 8,
+                            top: 8,
+                            child: SafeArea(
+                              child: IconButton(
+                                tooltip: '返回',
+                                onPressed: () =>
+                                    _player.onPopInvokedWithResult(false, null),
+                                icon: const Icon(
+                                  Icons.arrow_back,
+                                  color: Colors.white,
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
+                    );
+                  },
                 ),
               ),
-            ),
+              if (!isFullScreen || _showReplayList)
+                Positioned(
+                  right: 0,
+                  top: 0,
+                  bottom: 0,
+                  width: 360,
+                  child: _buildSidebar(
+                    context,
+                    colorScheme,
+                    showClose: isFullScreen,
+                  ),
+                ),
+            ],
           ),
-        ],
+        ),
+      );
+    });
+  }
+
+  Widget _buildSidebar(
+    BuildContext context,
+    ColorScheme colorScheme, {
+    required bool showClose,
+  }) {
+    return Material(
+      color: colorScheme.surface,
+      child: SafeArea(
+        top: true,
+        bottom: false,
+        left: false,
+        right: false,
+        child: Column(
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 14, 8, 10),
+              child: Row(
+                children: [
+                  Text(
+                    '直播回放',
+                    style: Theme.of(context).textTheme.titleMedium,
+                  ),
+                  const Spacer(),
+                  Text(
+                    '${widget.items.length} 场',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: colorScheme.outline,
+                    ),
+                  ),
+                  if (showClose)
+                    IconButton(
+                      tooltip: '关闭',
+                      onPressed: () =>
+                          setState(() => _showReplayList = false),
+                      icon: const Icon(Icons.close, size: 20),
+                    ),
+                ],
+              ),
+            ),
+            const Divider(height: 1),
+            Expanded(
+              child: ListView.separated(
+                itemCount: widget.items.length,
+                separatorBuilder: (_, __) => const Divider(height: 1),
+                itemBuilder: (context, index) {
+                  final item = widget.items[index];
+                  return _SidebarItem(
+                    item: item,
+                    selected: index == _currentIndex,
+                    onTap: () => _play(index),
+                    onIina: () => PageUtils.toLiveReplay(
+                      widget.mid,
+                      liveKey: item.liveKey,
+                      startTime: item.startTime,
+                      endTime: item.endTime,
+                    ),
+                  );
+                },
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -310,10 +472,12 @@ class _ReplayHeader extends StatefulWidget {
     super.key,
     required this.plPlayerController,
     required this.title,
+    required this.onBack,
   });
 
   final PlPlayerController plPlayerController;
   final String title;
+  final VoidCallback onBack;
 
   @override
   State<_ReplayHeader> createState() => _ReplayHeaderState();
@@ -342,7 +506,7 @@ class _ReplayHeaderState extends State<_ReplayHeader> with TimeBatteryMixin {
         child: Row(
           children: [
             IconButton(
-              onPressed: () => Get.back(),
+              onPressed: widget.onBack,
               icon: const Icon(Icons.arrow_back, color: Colors.white),
             ),
             Expanded(

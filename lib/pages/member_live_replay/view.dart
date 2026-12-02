@@ -221,7 +221,7 @@ class _ReplayCard extends StatelessWidget {
                         height: 1.35,
                       ),
                     ),
-                    const Spacer(),
+                    const SizedBox(height: 4),
                     Row(
                       children: [
                         Expanded(

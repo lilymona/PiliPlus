@@ -96,6 +96,7 @@ class PLVideoPlayer extends StatefulWidget {
     this.bottomControl,
     this.danmuWidget,
     this.showEpisodes,
+    this.forceShowEpisodes = false,
     this.showViewPoints,
     this.fill = Colors.black,
     this.alignment = Alignment.center,
@@ -111,6 +112,9 @@ class PLVideoPlayer extends StatefulWidget {
   final Widget? bottomControl;
   final Widget? danmuWidget;
   final ugc.ShowEpisodes? showEpisodes;
+
+  /// 没有分P/合集信息时也显示“选集”按钮（回放页用自己的列表充当选集）
+  final bool forceShowEpisodes;
   final VoidCallback? showViewPoints;
   final Color fill;
   final Alignment alignment;
@@ -404,6 +408,7 @@ class _PLVideoPlayerState extends State<PLVideoPlayer>
     final isPgc = !videoDetailController.isUgc;
     final isPlayAll = videoDetailController.isPlayAll;
     final anySeason = isSeason || isPart || isPgc || isPlayAll;
+    final showEpisodesBtn = anySeason || widget.forceShowEpisodes;
     final isFullScreen = this.isFullScreen;
     final double widgetWidth = isLandscape && isFullScreen ? 42 : 35;
 
@@ -871,7 +876,7 @@ class _PLVideoPlayerState extends State<PLVideoPlayer>
       if (isNotFileSource && plPlayerController.showDmChart) .dmChart,
       if (plPlayerController.isAnim) .superResolution,
       if (plPlayerController.showViewPoints) .viewPoints,
-      if (isNotFileSource && anySeason) .episode,
+      if (isNotFileSource && showEpisodesBtn) .episode,
       if (flag) .fit,
       if (isNotFileSource) .aiTranslate,
       .subtitle,
