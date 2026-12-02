@@ -82,6 +82,10 @@ typedef SubtitleData = ({bool isData, String id});
 
 class VideoDetailController extends GetxController
     with GetTickerProviderStateMixin, BlockMixin {
+  VideoDetailController({Map? arguments}) : _initArguments = arguments;
+
+  final Map? _initArguments;
+
   /// 路由传参
   late final Map args;
   late String bvid;
@@ -400,7 +404,7 @@ class VideoDetailController extends GetxController
   @override
   void onInit() {
     super.onInit();
-    args = Get.arguments;
+    args = _initArguments ?? Get.arguments;
     videoType = args['videoType'];
     if (videoType == VideoType.pgc) {
       if (!isLoginVideo) {

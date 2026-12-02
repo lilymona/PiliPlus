@@ -1,14 +1,22 @@
+import 'dart:async';
+
 import 'package:PiliPlus/common/style.dart';
 import 'package:PiliPlus/common/widgets/image/network_img_layer.dart';
 import 'package:PiliPlus/http/live.dart';
 import 'package:PiliPlus/http/loading_state.dart';
+import 'package:PiliPlus/models/common/video/source_type.dart';
+import 'package:PiliPlus/models/common/video/video_type.dart';
 import 'package:PiliPlus/models_new/live/live_replay/data.dart';
+import 'package:PiliPlus/models_new/video/video_detail/episode.dart'
+    show BaseEpisodeItem;
+import 'package:PiliPlus/models_new/video/video_detail/stat_detail.dart';
+import 'package:PiliPlus/pages/common/common_intro_controller.dart';
+import 'package:PiliPlus/pages/video/controller.dart';
 import 'package:PiliPlus/pages/video/widgets/header_control.dart'
     show TimeBatteryMixin;
 import 'package:PiliPlus/plugin/pl_player/controller.dart';
 import 'package:PiliPlus/plugin/pl_player/models/data_source.dart';
 import 'package:PiliPlus/plugin/pl_player/view/view.dart';
-import 'package:PiliPlus/plugin/pl_player/widgets/play_pause_btn.dart';
 import 'package:PiliPlus/utils/date_utils.dart';
 import 'package:PiliPlus/utils/duration_utils.dart';
 import 'package:PiliPlus/utils/page_utils.dart';
@@ -17,7 +25,7 @@ import 'package:flutter_smart_dialog/flutter_smart_dialog.dart';
 import 'package:get/get.dart';
 import 'package:material_ui/material_ui.dart';
 
-/// 直播回放在 app 内播放：左侧播放器，右侧回放列表
+/// 直播回放在 app 内播放：复用普通视频详情页的播放器与控制层
 class LiveReplayPlayerPage extends StatefulWidget {
   const LiveReplayPlayerPage({
     super.key,
@@ -35,7 +43,12 @@ class LiveReplayPlayerPage extends StatefulWidget {
 }
 
 class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
+  late final String _heroTag;
+  late final VideoDetailController _videoDetailController;
   late final PlPlayerController _player;
+  late final _ReplayIntroController _introController;
+  StreamSubscription<bool>? _seekSub;
+
   late int _currentIndex;
   bool _initialized = false;
   bool _loading = true;
@@ -49,7 +62,44 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
   void initState() {
     super.initState();
     _currentIndex = widget.initialIndex;
-    _player = PlPlayerController.getInstance(isLive: true);
+    _heroTag =
+        'liveReplay_${widget.mid}_${DateTime.now().microsecondsSinceEpoch}';
+
+    // 复用普通视频详情的控制器与底部控制层；这里只需要播放器相关能力，
+    // 通过占位参数跳过视频详情/简介的网络请求。
+    _videoDetailController = Get.put(
+      VideoDetailController(
+        arguments: <String, dynamic>{
+          'videoType': VideoType.ugc,
+          'bvid': '',
+          'aid': 0,
+          'cid': 0,
+          'heroTag': _heroTag,
+          'cover': '',
+          'isVertical': false,
+          'sourceType': SourceType.normal,
+          'title': _currentItem.title ?? '直播回放',
+        },
+      ),
+      tag: _heroTag,
+    );
+
+    _player = _videoDetailController.plPlayerController;
+    // 回放流由本页每次重新获取，不交给视频详情页的重载逻辑
+    _player.onReload = null;
+    _introController = _ReplayIntroController();
+
+    // 普通视频页的 seek 不强制恢复播放；回放拖动结束后显式续播
+    _seekSub = _player.isSeeking.listen((seeking) {
+      if (!seeking && _initialized) {
+        Future.microtask(() {
+          if (mounted) {
+            _player.play();
+          }
+        });
+      }
+    });
+
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _play(widget.initialIndex);
     });
@@ -58,7 +108,9 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
   @override
   void dispose() {
     _requestId++;
+    _seekSub?.cancel();
     _player.dispose();
+    Get.delete<VideoDetailController>(tag: _heroTag);
     super.dispose();
   }
 
@@ -97,8 +149,11 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
         try {
           await _player.setDataSource(
             NetworkSource(videoSource: stream, audioSource: null),
-            isLive: true,
-            autoplay: true,
+            autoplay: false,
+            // HLS 的 duration 不总是可靠，优先使用接口返回的时长
+            duration: (item.duration != null && item.duration! > 0)
+                ? Duration(seconds: item.duration!)
+                : null,
             isVertical: false,
             autoFullScreenFlag: false,
           );
@@ -109,12 +164,7 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
             _initialized = true;
             _loading = false;
           });
-          // autoplay 依赖页面注册的 playCallBack，这里必须显式播放
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (mounted && requestId == _requestId) {
-              _player.play();
-            }
-          });
+          await _player.play();
           return;
         } catch (_) {
           // fall through
@@ -133,21 +183,6 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
     final colorScheme = Theme.of(context).colorScheme;
     return Scaffold(
       backgroundColor: Colors.black,
-      appBar: AppBar(
-        backgroundColor: Colors.black,
-        foregroundColor: Colors.white,
-        elevation: 0,
-        leading: IconButton(
-          tooltip: '返回',
-          onPressed: () => Get.back(),
-          icon: const Icon(Icons.arrow_back),
-        ),
-        title: Text(
-          _currentItem.title ?? '直播回放',
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-        ),
-      ),
       body: Row(
         children: [
           Expanded(
@@ -161,21 +196,14 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
                           maxWidth: constraints.maxWidth,
                           maxHeight: constraints.maxHeight,
                           plPlayerController: _player,
+                          videoDetailController: _videoDetailController,
+                          introController: _introController,
                           headerControl: _ReplayHeader(
                             key: _headerKey,
                             plPlayerController: _player,
                             title: _currentItem.title ?? '',
                           ),
-                          // 内置底部控制条依赖视频详情控制器，这里用页面外置控制条
-                          bottomControl: const SizedBox.shrink(),
                         ),
-                      ),
-                    if (_initialized)
-                      Positioned(
-                        left: 0,
-                        right: 0,
-                        bottom: 0,
-                        child: _ReplayControls(player: _player),
                       ),
                     if (_loading)
                       const Positioned.fill(
@@ -193,6 +221,22 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
                           ),
                         ),
                       ),
+                    // 首帧未就绪时控制层还不存在，保留一个临时返回入口
+                    if (!_initialized)
+                      Positioned(
+                        left: 8,
+                        top: 8,
+                        child: SafeArea(
+                          child: IconButton(
+                            tooltip: '返回',
+                            onPressed: () => Get.back(),
+                            icon: const Icon(
+                              Icons.arrow_back,
+                              color: Colors.white,
+                            ),
+                          ),
+                        ),
+                      ),
                   ],
                 );
               },
@@ -203,7 +247,7 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
             child: Material(
               color: colorScheme.surface,
               child: SafeArea(
-                top: false,
+                top: true,
                 bottom: false,
                 left: false,
                 right: false,
@@ -260,6 +304,7 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
   }
 }
 
+/// 回放页只需要一个带有返回按钮的控制层头部
 class _ReplayHeader extends StatefulWidget {
   const _ReplayHeader({
     super.key,
@@ -319,91 +364,43 @@ class _ReplayHeaderState extends State<_ReplayHeader> with TimeBatteryMixin {
   }
 }
 
-/// 常驻播放控制条：不依赖播放器内置的按需显示控制层
-class _ReplayControls extends StatefulWidget {
-  const _ReplayControls({required this.player});
-
-  final PlPlayerController player;
+/// 只作为普通播放器控制层的占位简介控制器，不发起任何网络请求
+class _ReplayIntroController extends CommonIntroController {
+  @override
+  bool get isShowOnlineTotal => false;
 
   @override
-  State<_ReplayControls> createState() => _ReplayControlsState();
-}
-
-class _ReplayControlsState extends State<_ReplayControls> {
-  double? _dragValue;
+  void queryVideoIntro() {}
 
   @override
-  Widget build(BuildContext context) {
-    final player = widget.player;
-    return DecoratedBox(
-      decoration: const BoxDecoration(
-        gradient: LinearGradient(
-          begin: Alignment.bottomCenter,
-          end: Alignment.topCenter,
-          colors: [Color(0xCC000000), Colors.transparent],
-        ),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(8, 20, 12, 8),
-        child: Row(
-          children: [
-            PlayOrPauseButton(plPlayerController: player),
-            const SizedBox(width: 4),
-            Expanded(
-              child: Obx(() {
-                final duration = player.duration.value;
-                final max = duration > 0 ? duration.toDouble() : 1.0;
-                final position =
-                    _dragValue ??
-                    player.position.value.toDouble().clamp(0.0, max).toDouble();
-                return Row(
-                  children: [
-                    Expanded(
-                      child: SliderTheme(
-                        data: SliderTheme.of(context).copyWith(
-                          trackHeight: 2.5,
-                          thumbShape: const RoundSliderThumbShape(
-                            enabledThumbRadius: 6,
-                          ),
-                          overlayShape: const RoundSliderOverlayShape(
-                            overlayRadius: 12,
-                          ),
-                        ),
-                        child: Slider(
-                          value: position,
-                          max: max,
-                          onChanged: duration > 0
-                              ? (value) => setState(() => _dragValue = value)
-                              : null,
-                          onChangeEnd: duration > 0
-                              ? (value) {
-                                  setState(() => _dragValue = null);
-                                  player.seekTo(
-                                    Duration(seconds: value.round()),
-                                  );
-                                }
-                              : null,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 4),
-                    Text(
-                      '${DurationUtils.formatDuration(position.round())} / '
-                      '${DurationUtils.formatDuration(duration)}',
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 11,
-                      ),
-                    ),
-                  ],
-                );
-              }),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
+  int get copyright => 0;
+
+  @override
+  void actionLikeVideo() {}
+
+  @override
+  void actionShareVideo(BuildContext context) {}
+
+  @override
+  void actionTriple() {}
+
+  @override
+  Future<void> actionFavVideo({bool isQuick = false}) async {}
+
+  @override
+  (Object, int) get getFavRidType => throw UnimplementedError();
+
+  @override
+  StatDetail? getStat() => null;
+
+  @override
+  void onChangeEpisode(BaseEpisodeItem episode) {}
+
+  @override
+  bool prevPlay() => false;
+
+  @override
+  bool nextPlay() => false;
 }
 
 class _SidebarItem extends StatelessWidget {
