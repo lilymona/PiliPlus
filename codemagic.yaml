@@ -1,0 +1,89 @@
+workflows:
+  macos-release:
+    name: macOS Release
+    # arm64 macOS 实例；Xcode 26.6 与 Flutter 3.47.9 固定版本
+    # 如果 mac_mini_m2 镜像没有 26.6，改用 mac_mini_m4（同为 arm64）
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    environment:
+      # 与项目 .fvmrc 中的 3.47.9 保持一致
+      flutter: "3.47.9"
+      xcode: "26.6"
+
+    # 只在打 tag 时自动触发，也可在 Codemagic 控制台手动 Start new build
+    # 如果 tag 不带 v 前缀，把 pattern 改成 "*"
+    triggering:
+      events:
+        - tag
+      tag_patterns:
+        - pattern: "v*"
+          include: true
+
+    scripts:
+      - name: Checkout info
+        script: |
+          # 与 mac.yml 的 fetch-depth: 0 对齐，保证版本号中的 commit 计数一致
+          if [ -f .git/shallow ]; then git fetch --unshallow; fi
+          echo "CM_BUILD_DIR=$CM_BUILD_DIR"
+          echo "CM_TAG=$CM_TAG"
+          git log -1 --format='%H %s'
+
+      - name: Ensure PowerShell
+        script: |
+          if ! command -v pwsh >/dev/null 2>&1; then
+            brew install powershell/tap/powershell
+          fi
+          pwsh --version
+
+      - name: Set and extract version
+        script: |
+          export GITHUB_WORKSPACE="$CM_BUILD_DIR"
+          export GITHUB_ENV="$CM_ENV"
+          pwsh -NoProfile -File lib/scripts/build.ps1
+          cat "$CM_ENV"
+
+      - name: Apply patch
+        script: |
+          export GITHUB_WORKSPACE="$CM_BUILD_DIR"
+          export FLUTTER_ROOT="${FLUTTER_ROOT:-$(dirname "$(dirname "$(command -v flutter)")")}"
+          echo "FLUTTER_ROOT=$FLUTTER_ROOT"
+          pwsh -NoProfile -File lib/scripts/patch.ps1 macOS
+
+      - name: Verify Xcode 26.6
+        script: |
+          xcodebuild -version
+          if ! xcodebuild -version | grep -q "Xcode 26.6"; then
+            echo "Xcode 26.6 is not active. Check Codemagic's available Xcode versions."
+            exit 1
+          fi
+
+      - name: Build macOS
+        script: |
+          flutter --version
+          flutter build macos --release --dart-define-from-file=pili_release.json --no-pub
+
+      - name: Prepare upload
+        script: |
+          npm install --global create-dmg
+          create-dmg build/macos/Build/Products/Release/PiliPlus.app || true
+          ls -l *.dmg
+
+      - name: Rename DMG
+        script: |
+          test -n "$version" || { echo "version is empty"; exit 1; }
+          mv PiliPlus*.dmg "PiliPlus_macos_${version}.dmg"
+          ls -l "PiliPlus_macos_${version}.dmg"
+
+    artifacts:
+      - PiliPlus_macos_*.dmg
+
+# mac.yml 的 GitHub Release 步骤需要 token；如需在 tag 构建时同步创建 Release，
+# 在 Codemagic 配置 GITHUB_TOKEN 后取消下面注释：
+# publishing:
+#   github_releases:
+#     api_token: $GITHUB_TOKEN
+#     repository_name: lilymona/PiliPlus
+#     tag_name: $CM_TAG
+#     name: $CM_TAG
+#     artifacts:
+#       - PiliPlus_macos_*.dmg
