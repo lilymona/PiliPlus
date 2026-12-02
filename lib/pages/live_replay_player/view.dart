@@ -108,36 +108,48 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
       if (!_initialized) {
         return;
       }
-      final target = _player.lastSeekTarget;
+      // BottomControl.onSeek 先更新 position 再触发 onSeekEnd(isSeeking=false)，
+      // 而 seekTo 在其后才写入 lastSeekTarget，所以这里要等一个微任务再读目标值。
       ReplayDebugLog.write(ReplayDebugLog.snapshot(_player, 'seek-end'));
-      Future.delayed(const Duration(milliseconds: 300), () {
-        if (mounted) {
-          _player.play();
-          ReplayDebugLog.write('seek-resume play() target=$target');
-        }
-      });
-      Future.delayed(const Duration(seconds: 2), () {
+      Future.microtask(() {
         if (!mounted) {
           return;
         }
-        final pos = _player.videoPlayerController?.state.position;
-        final delta = (pos != null && target != null)
-            ? (pos - target).inMilliseconds.abs()
-            : null;
-        final state = _player.videoPlayerController?.state;
-        final completed = state?.completed ?? false;
-        final playing = state?.playing ?? false;
-        final landed = delta != null && delta < 4000;
+        final target = _player.lastSeekTarget ??
+            Duration(seconds: _player.seekPosition.value);
         ReplayDebugLog.write(
-          'seek-land target=$target pos=$pos deltaMs=$delta '
-          'completed=$completed playing=$playing '
-          '${landed ? 'LANDED' : 'NOT_LANDED'}',
+          'seek-target target=$target position=${_player.position.value}s '
+          'seekPosition=${_player.seekPosition.value}s',
         );
-        ReplayDebugLog.write(ReplayDebugLog.snapshot(_player, 'seek-2s'));
-        if (target != null && !completed && !landed && !playing) {
-          ReplayDebugLog.write('seek-land-fail -> reloadAt($target)');
-          _reloadAt(target);
-        }
+        Future.delayed(const Duration(milliseconds: 300), () {
+          if (mounted) {
+            _player.play();
+            ReplayDebugLog.write('seek-resume play() target=$target');
+          }
+        });
+        Future.delayed(const Duration(seconds: 2), () {
+          if (!mounted) {
+            return;
+          }
+          final pos = _player.videoPlayerController?.state.position;
+          final delta = pos == null
+              ? null
+              : (pos - target).inMilliseconds.abs();
+          final state = _player.videoPlayerController?.state;
+          final completed = state?.completed ?? false;
+          final playing = state?.playing ?? false;
+          final landed = delta != null && delta < 4000;
+          ReplayDebugLog.write(
+            'seek-land target=$target pos=$pos deltaMs=$delta '
+            'completed=$completed playing=$playing '
+            '${landed ? 'LANDED' : 'NOT_LANDED'}',
+          );
+          ReplayDebugLog.write(ReplayDebugLog.snapshot(_player, 'seek-2s'));
+          if (!completed && !landed && !playing) {
+            ReplayDebugLog.write('seek-land-fail -> reloadAt($target)');
+            _reloadAt(target);
+          }
+        });
       });
     });
 
