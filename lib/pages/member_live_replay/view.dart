@@ -93,8 +93,8 @@ class _MemberLiveReplayState extends State<MemberLiveReplay>
           ),
           sliver: SliverGrid.builder(
             gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-              maxCrossAxisExtent: 260,
-              mainAxisExtent: 250,
+              maxCrossAxisExtent: 224,
+              mainAxisExtent: 212,
               mainAxisSpacing: 8,
               crossAxisSpacing: 8,
             ),
@@ -208,7 +208,7 @@ class _ReplayCard extends StatelessWidget {
             ),
             Expanded(
               child: Padding(
-                padding: const EdgeInsets.fromLTRB(8, 6, 8, 6),
+                padding: const EdgeInsets.fromLTRB(8, 4, 8, 4),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
@@ -218,10 +218,10 @@ class _ReplayCard extends StatelessWidget {
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         fontSize: theme.textTheme.bodyMedium!.fontSize,
-                        height: 1.35,
+                        height: 1.3,
                       ),
                     ),
-                    const SizedBox(height: 4),
+                    const Spacer(),
                     Row(
                       children: [
                         Expanded(

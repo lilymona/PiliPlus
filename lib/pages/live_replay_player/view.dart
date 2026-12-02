@@ -4,6 +4,8 @@ import 'dart:convert';
 import 'package:PiliPlus/common/style.dart';
 import 'package:PiliPlus/common/widgets/flutter/pop_scope.dart';
 import 'package:PiliPlus/common/widgets/image/network_img_layer.dart';
+import 'package:PiliPlus/common/widgets/marquee.dart';
+import 'package:PiliPlus/common/widgets/player_bar.dart';
 import 'package:PiliPlus/http/live.dart';
 import 'package:PiliPlus/http/loading_state.dart';
 import 'package:PiliPlus/models/common/video/source_type.dart';
@@ -13,6 +15,7 @@ import 'package:PiliPlus/models_new/video/video_detail/episode.dart'
     show BaseEpisodeItem;
 import 'package:PiliPlus/models_new/video/video_detail/stat_detail.dart';
 import 'package:PiliPlus/pages/common/common_intro_controller.dart';
+import 'package:PiliPlus/pages/live_replay_player/replay_debug_log.dart';
 import 'package:PiliPlus/pages/video/controller.dart';
 import 'package:PiliPlus/pages/video/widgets/header_control.dart'
     show TimeBatteryMixin;
@@ -22,7 +25,9 @@ import 'package:PiliPlus/plugin/pl_player/view/view.dart';
 import 'package:PiliPlus/utils/date_utils.dart';
 import 'package:PiliPlus/utils/duration_utils.dart';
 import 'package:PiliPlus/utils/page_utils.dart';
+import 'package:PiliPlus/utils/utils.dart';
 import 'package:flutter_smart_dialog/flutter_smart_dialog.dart';
+import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import 'package:get/get.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -65,6 +70,7 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
   @override
   void initState() {
     super.initState();
+    ReplayDebugLog.init();
     _currentIndex = widget.initialIndex;
     _heroTag =
         'liveReplay_${widget.mid}_${DateTime.now().microsecondsSinceEpoch}';
@@ -95,13 +101,44 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
 
     // 普通视频页的 seek 不强制恢复播放；回放拖动结束后稍等 seek 落地再续播
     _seekSub = _player.isSeeking.listen((seeking) {
-      if (!seeking && _initialized) {
-        Future.delayed(const Duration(milliseconds: 300), () {
-          if (mounted) {
-            _player.play();
-          }
-        });
+      if (seeking) {
+        ReplayDebugLog.write(ReplayDebugLog.snapshot(_player, 'seek-start'));
+        return;
       }
+      if (!_initialized) {
+        return;
+      }
+      final target = _player.lastSeekTarget;
+      ReplayDebugLog.write(ReplayDebugLog.snapshot(_player, 'seek-end'));
+      Future.delayed(const Duration(milliseconds: 300), () {
+        if (mounted) {
+          _player.play();
+          ReplayDebugLog.write('seek-resume play() target=$target');
+        }
+      });
+      Future.delayed(const Duration(seconds: 2), () {
+        if (!mounted) {
+          return;
+        }
+        final pos = _player.videoPlayerController?.state.position;
+        final delta = (pos != null && target != null)
+            ? (pos - target).inMilliseconds.abs()
+            : null;
+        final state = _player.videoPlayerController?.state;
+        final completed = state?.completed ?? false;
+        final playing = state?.playing ?? false;
+        final landed = delta != null && delta < 4000;
+        ReplayDebugLog.write(
+          'seek-land target=$target pos=$pos deltaMs=$delta '
+          'completed=$completed playing=$playing '
+          '${landed ? 'LANDED' : 'NOT_LANDED'}',
+        );
+        ReplayDebugLog.write(ReplayDebugLog.snapshot(_player, 'seek-2s'));
+        if (target != null && !completed && !landed && !playing) {
+          ReplayDebugLog.write('seek-land-fail -> reloadAt($target)');
+          _reloadAt(target);
+        }
+      });
     });
 
     // 退出全屏时收起选集浮层，下次全屏默认隐藏
@@ -122,6 +159,7 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
     _seekSub?.cancel();
     _fullscreenSub?.cancel();
     _player.dispose();
+    ReplayDebugLog.dispose();
     Get.delete<VideoDetailController>(tag: _heroTag);
     super.dispose();
   }
@@ -134,6 +172,10 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
     final liveKey = item.liveKey;
     final startTime = item.startTime;
     final endTime = item.endTime;
+    ReplayDebugLog.section(
+      'play index=$index title=${item.title} liveKey=$liveKey '
+      'range=$startTime-$endTime sessionDuration=${item.duration}',
+    );
     if (liveKey == null || startTime == null || endTime == null) {
       SmartDialog.showToast('该回放缺少播放信息');
       return;
@@ -154,6 +196,11 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
     }
     if (res case Success(:final response)) {
       final streams = _streamsOf(response.list);
+      ReplayDebugLog.write(
+        'stream-ok fragments=${streams.length} '
+        'ranges=${streams.map((e) => '${e.startTime}-${e.endTime}').join(',')} '
+        'timeline=${_timelineDuration(streams, item)}',
+      );
       if (streams.isNotEmpty) {
         try {
           await _player.setDataSource(
@@ -166,6 +213,13 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
             isVertical: false,
             autoFullScreenFlag: false,
           );
+          ReplayDebugLog.attachPlayer(_player);
+          ReplayDebugLog.write(
+            ReplayDebugLog.snapshot(_player, 'after-setDataSource'),
+          );
+          for (final stream in streams.take(3)) {
+            unawaited(ReplayDebugLog.probeUrl(stream.stream!));
+          }
           if (!mounted || requestId != _requestId) {
             return;
           }
@@ -176,10 +230,12 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
           });
           await _player.play();
           return;
-        } catch (_) {
-          // fall through
+        } catch (e) {
+          ReplayDebugLog.write('setDataSource-error $e');
         }
       }
+    } else {
+      ReplayDebugLog.write('stream-api-error $res');
     }
     if (!mounted || requestId != _requestId) {
       return;
@@ -247,8 +303,12 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
   /// 播放器卡顿或 seek 失败时重新拉流，保证过期签名/断流后能继续
   Future<void> _reloadAt(Duration? position) async {
     if (!mounted || _reloading) {
+      ReplayDebugLog.write(
+        'reload-skip mounted=$mounted reloading=$_reloading target=$position',
+      );
       return;
     }
+    ReplayDebugLog.write('reload-start target=$position index=$_currentIndex');
     final item = _currentItem;
     final liveKey = item.liveKey;
     final startTime = item.startTime;
@@ -269,6 +329,10 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
       }
       if (res case Success(:final response)) {
         final streams = _streamsOf(response.list);
+        ReplayDebugLog.write(
+          'reload-stream-ok fragments=${streams.length} '
+          'ranges=${streams.map((e) => '${e.startTime}-${e.endTime}').join(',')}',
+        );
         if (streams.isNotEmpty) {
           await _player.setDataSource(
             NetworkSource(
@@ -281,15 +345,23 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
             isVertical: false,
             autoFullScreenFlag: false,
           );
+          ReplayDebugLog.attachPlayer(_player);
+          ReplayDebugLog.write(
+            ReplayDebugLog.snapshot(_player, 'reload-after-setDataSource'),
+          );
           if (mounted) {
             await _player.play();
           }
         }
+      } else {
+        ReplayDebugLog.write('reload-stream-error $res');
       }
-    } catch (_) {
+    } catch (e) {
       // 重载失败保持当前播放状态，避免打断
+      ReplayDebugLog.write('reload-exception $e');
     } finally {
       _reloading = false;
+      ReplayDebugLog.write('reload-end target=$position');
     }
   }
 
@@ -398,6 +470,11 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
     });
   }
 
+  void _copyDebugLog() {
+    Utils.copyText(ReplayDebugLog.read(), needToast: false);
+    SmartDialog.showToast('诊断日志已复制');
+  }
+
   Widget _buildSidebar(
     BuildContext context,
     ColorScheme colorScheme, {
@@ -427,6 +504,11 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
                       fontSize: 12,
                       color: colorScheme.outline,
                     ),
+                  ),
+                  IconButton(
+                    tooltip: '复制诊断日志',
+                    onPressed: _copyDebugLog,
+                    icon: const Icon(Icons.bug_report_outlined, size: 18),
                   ),
                   if (showClose)
                     IconButton(
@@ -484,6 +566,10 @@ class _ReplayHeader extends StatefulWidget {
 }
 
 class _ReplayHeaderState extends State<_ReplayHeader> with TimeBatteryMixin {
+  static const _btnWidth = 42.0;
+  static const _btnHeight = 34.0;
+  static const _btnStyle = ButtonStyle(padding: WidgetStatePropertyAll(.zero));
+
   @override
   late final plPlayerController = widget.plPlayerController;
 
@@ -499,29 +585,40 @@ class _ReplayHeaderState extends State<_ReplayHeader> with TimeBatteryMixin {
   @override
   Widget build(BuildContext context) {
     showCurrTimeIfNeeded(isFullScreen);
-    return Material(
-      color: Colors.transparent,
-      child: SafeArea(
-        bottom: false,
-        child: Row(
+    // 与 video_detail 的 HeaderControl 保持一致：PlayerBar + 42x34 返回键
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 12),
+      child: PlayerBar(
+        left: Row(
+          mainAxisSize: MainAxisSize.min,
           children: [
-            IconButton(
-              onPressed: widget.onBack,
-              icon: const Icon(Icons.arrow_back, color: Colors.white),
-            ),
-            Expanded(
-              child: Text(
-                widget.title,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
+            SizedBox(
+              width: _btnWidth,
+              height: _btnHeight,
+              child: IconButton(
+                tooltip: '返回',
+                style: _btnStyle,
+                onPressed: widget.onBack,
+                icon: const Icon(
+                  FontAwesomeIcons.arrowLeft,
+                  size: 15,
                   color: Colors.white,
-                  fontSize: 14,
                 ),
               ),
             ),
-            const SizedBox(width: 12),
           ],
+        ),
+        right: const SizedBox.shrink(),
+        title: Padding(
+          padding: const EdgeInsets.only(right: 10),
+          child: MarqueeText(
+            widget.title,
+            spacing: 30,
+            velocity: 30,
+            strutStyle: const StrutStyle(fontSize: 16, leading: 0),
+            style: const TextStyle(color: Colors.white, fontSize: 16),
+            provider: effectiveProvider,
+          ),
         ),
       ),
     );
