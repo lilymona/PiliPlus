@@ -584,7 +584,7 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
                 left: 0,
                 top: 0,
                 bottom: 0,
-                right: isFullScreen ? 0 : 300,
+                right: isFullScreen ? 0 : 280,
                 child: LayoutBuilder(
                   builder: (context, constraints) {
                     return Stack(
@@ -655,12 +655,25 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
                   },
                 ),
               ),
+              // 全屏选集浮层与普通视频页一致：点击播放器空白处关闭
+              if (isFullScreen && _showReplayList)
+                Positioned.fill(
+                  child: ModalBarrier(
+                    color: Colors.transparent,
+                    dismissible: true,
+                    onDismiss: () {
+                      if (mounted) {
+                        setState(() => _showReplayList = false);
+                      }
+                    },
+                  ),
+                ),
               if (!isFullScreen || _showReplayList)
                 Positioned(
                   right: 0,
                   top: 0,
                   bottom: 0,
-                  width: 300,
+                  width: 280,
                   child: _buildSidebar(
                     context,
                     colorScheme,
