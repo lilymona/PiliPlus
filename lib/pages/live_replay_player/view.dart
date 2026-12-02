@@ -53,15 +53,21 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
   late final VideoDetailController _videoDetailController;
   late final PlPlayerController _player;
   late final _ReplayIntroController _introController;
-  StreamSubscription<bool>? _seekSub;
   StreamSubscription<bool>? _fullscreenSub;
 
   late int _currentIndex;
   bool _initialized = false;
   bool _loading = true;
-  bool _reloading = false;
+  bool _serverSeeking = false;
+  Duration? _pendingSeek;
   bool _showReplayList = false;
   int _requestId = 0;
+
+  // 整场回放的分段（用于把时间轴位置折算成服务端时间）
+  List<LiveReplayStream> _timelineStreams = const [];
+  Duration _timelineTotal = Duration.zero;
+  // 当前播放流在整场时间轴上的起点
+  Duration _positionOffset = Duration.zero;
 
   final _headerKey = GlobalKey<TimeBatteryMixin>();
 
@@ -97,61 +103,9 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
     _player = _videoDetailController.plPlayerController;
     // 卡顿/seek 失败时重新取签名流并按目标位置 loadfile
     _player.onReload = _reloadAt;
+    // 回放的长 HLS 直接本地 seek 会拿到无法解码的分片，改为服务端重新取流
+    _player.onSeekRequest = _handleSeekRequest;
     _introController = _ReplayIntroController();
-
-    // 普通视频页的 seek 不强制恢复播放；回放拖动结束后稍等 seek 落地再续播
-    _seekSub = _player.isSeeking.listen((seeking) {
-      if (seeking) {
-        ReplayDebugLog.write(ReplayDebugLog.snapshot(_player, 'seek-start'));
-        return;
-      }
-      if (!_initialized) {
-        return;
-      }
-      // BottomControl.onSeek 先更新 position 再触发 onSeekEnd(isSeeking=false)，
-      // 而 seekTo 在其后才写入 lastSeekTarget，所以这里要等一个微任务再读目标值。
-      ReplayDebugLog.write(ReplayDebugLog.snapshot(_player, 'seek-end'));
-      Future.microtask(() {
-        if (!mounted) {
-          return;
-        }
-        final target = _player.lastSeekTarget ??
-            Duration(seconds: _player.seekPosition.value);
-        ReplayDebugLog.write(
-          'seek-target target=$target position=${_player.position.value}s '
-          'seekPosition=${_player.seekPosition.value}s',
-        );
-        Future.delayed(const Duration(milliseconds: 300), () {
-          if (mounted) {
-            _player.play();
-            ReplayDebugLog.write('seek-resume play() target=$target');
-          }
-        });
-        Future.delayed(const Duration(seconds: 2), () {
-          if (!mounted) {
-            return;
-          }
-          final pos = _player.videoPlayerController?.state.position;
-          final delta = pos == null
-              ? null
-              : (pos - target).inMilliseconds.abs();
-          final state = _player.videoPlayerController?.state;
-          final completed = state?.completed ?? false;
-          final playing = state?.playing ?? false;
-          final landed = delta != null && delta < 4000;
-          ReplayDebugLog.write(
-            'seek-land target=$target pos=$pos deltaMs=$delta '
-            'completed=$completed playing=$playing '
-            '${landed ? 'LANDED' : 'NOT_LANDED'}',
-          );
-          ReplayDebugLog.write(ReplayDebugLog.snapshot(_player, 'seek-2s'));
-          if (!completed && !landed && !playing) {
-            ReplayDebugLog.write('seek-land-fail -> reloadAt($target)');
-            _reloadAt(target);
-          }
-        });
-      });
-    });
 
     // 退出全屏时收起选集浮层，下次全屏默认隐藏
     _fullscreenSub = _player.isFullScreen.listen((fullscreen) {
@@ -168,7 +122,6 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
   @override
   void dispose() {
     _requestId++;
-    _seekSub?.cancel();
     _fullscreenSub?.cancel();
     _player.dispose();
     ReplayDebugLog.dispose();
@@ -193,6 +146,8 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
       return;
     }
     final requestId = ++_requestId;
+    _serverSeeking = false;
+    _pendingSeek = null;
     setState(() {
       _currentIndex = index;
       _loading = true;
@@ -208,12 +163,14 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
     }
     if (res case Success(:final response)) {
       final streams = _streamsOf(response.list);
-      ReplayDebugLog.write(
-        'stream-ok fragments=${streams.length} '
-        'ranges=${streams.map((e) => '${e.startTime}-${e.endTime}').join(',')} '
-        'timeline=${_timelineDuration(streams, item)}',
-      );
       if (streams.isNotEmpty) {
+        final total = _timelineDuration(streams, item) ?? Duration.zero;
+        _timelineStreams = streams;
+        _timelineTotal = total;
+        _positionOffset = Duration.zero;
+        ReplayDebugLog.write(
+          'play index=$index fragments=${streams.length} total=${total.inSeconds}s',
+        );
         try {
           await _player.setDataSource(
             NetworkSource(
@@ -221,17 +178,10 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
               audioSource: null,
             ),
             autoplay: false,
-            duration: _timelineDuration(streams, item),
+            duration: total > Duration.zero ? total : null,
             isVertical: false,
             autoFullScreenFlag: false,
           );
-          ReplayDebugLog.attachPlayer(_player);
-          ReplayDebugLog.write(
-            ReplayDebugLog.snapshot(_player, 'after-setDataSource'),
-          );
-          for (final stream in streams.take(3)) {
-            unawaited(ReplayDebugLog.probeUrl(stream.stream!));
-          }
           if (!mounted || requestId != _requestId) {
             return;
           }
@@ -243,7 +193,7 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
           await _player.play();
           return;
         } catch (e) {
-          ReplayDebugLog.write('setDataSource-error $e');
+          ReplayDebugLog.write('play-error $e');
         }
       }
     } else {
@@ -312,69 +262,210 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
     return null;
   }
 
-  /// 播放器卡顿或 seek 失败时重新拉流，保证过期签名/断流后能继续
-  Future<void> _reloadAt(Duration? position) async {
-    if (!mounted || _reloading) {
-      ReplayDebugLog.write(
-        'reload-skip mounted=$mounted reloading=$_reloading target=$position',
-      );
-      return;
+  /// 拖动进度条后的跳转：已缓存的小范围仍走本地 seek，
+  /// 其余用服务端重新取流，避免 mpv 在长 HLS 上跳到无法解码的分片。
+  Future<bool> _handleSeekRequest(Duration position) async {
+    if (!_initialized || _timelineStreams.isEmpty) {
+      return false;
     }
-    ReplayDebugLog.write('reload-start target=$position index=$_currentIndex');
+    final absolute = _clampPosition(position);
+    // 早于当前流起点时不在已加载区间内，必须重新取流
+    final inside = absolute >= _positionOffset;
+    final nativeTarget = _nativeOf(absolute);
+    final nativePos =
+        _player.videoPlayerController?.state.position ?? Duration.zero;
+    final cacheEnd = _cacheEnd();
+    final inCache = inside &&
+        cacheEnd != null &&
+        nativeTarget <= cacheEnd + const Duration(seconds: 2) &&
+        nativeTarget >= nativePos - const Duration(seconds: 10);
+    if (_serverSeeking) {
+      // 正在重新取流，记下最新目标，加载完成后继续跳转
+      _pendingSeek = absolute;
+      ReplayDebugLog.write('seek pos=${absolute.inSeconds}s -> queued');
+      return true;
+    }
+    ReplayDebugLog.write(
+      'seek pos=${absolute.inSeconds}s offset=${_positionOffset.inSeconds}s '
+      'native=${nativeTarget.inSeconds}s cacheEnd=${cacheEnd?.inSeconds} '
+      'cur=${nativePos.inSeconds}s -> ${inCache ? 'local' : 'server'}',
+    );
+    if (inCache) {
+      await _player.seekToLocal(nativeTarget);
+      unawaited(_player.play());
+      return true;
+    }
+    await _serverSeek(absolute);
+    return true;
+  }
+
+  Duration _clampPosition(Duration position) {
+    if (position < Duration.zero) {
+      return Duration.zero;
+    }
+    if (_timelineTotal > Duration.zero && position > _timelineTotal) {
+      return _timelineTotal;
+    }
+    return position;
+  }
+
+  Duration _nativeOf(Duration absolute) {
+    final native = absolute - _positionOffset;
+    return native < Duration.zero ? Duration.zero : native;
+  }
+
+  /// mpv 解复用器已缓存到的原生时间位置，用于判断能否本地跳转
+  Duration? _cacheEnd() {
+    final raw = _player.videoPlayerController?.getProperty(
+      'demuxer-cache-time',
+    );
+    final seconds = double.tryParse(raw ?? '');
+    if (seconds == null || seconds <= 0) {
+      return null;
+    }
+    return Duration(milliseconds: (seconds * 1000).round());
+  }
+
+  /// 整场时间轴位置 -> 该位置的直播时间戳
+  int? _sessionTimeOf(Duration position) {
+    var acc = 0;
+    for (final s in _timelineStreams) {
+      final start = s.startTime;
+      final end = s.endTime;
+      if (start == null || end == null || end <= start) {
+        continue;
+      }
+      final length = end - start;
+      if (position.inSeconds < acc + length) {
+        return start + (position.inSeconds - acc);
+      }
+      acc += length;
+    }
+    return null;
+  }
+
+  /// 直播时间戳 -> 整场时间轴位置，保证 UI 进度与原时间轴对齐
+  Duration _offsetOfSessionTime(int sessionTime) {
+    var acc = 0;
+    for (final s in _timelineStreams) {
+      final start = s.startTime;
+      final end = s.endTime;
+      if (start == null || end == null || end <= start) {
+        continue;
+      }
+      if (sessionTime < start) {
+        return Duration(seconds: acc);
+      }
+      if (sessionTime < end) {
+        return Duration(seconds: acc + (sessionTime - start));
+      }
+      acc += end - start;
+    }
+    return Duration(seconds: acc);
+  }
+
+  /// 服务端 seek：从目标时间重新取流，新流从头播放，UI 位置按偏移映射
+  Future<void> _serverSeek(Duration position) async {
     final item = _currentItem;
     final liveKey = item.liveKey;
-    final startTime = item.startTime;
-    final endTime = item.endTime;
-    if (liveKey == null || startTime == null || endTime == null) {
+    final sessionEnd = item.endTime;
+    final sessionTime = _sessionTimeOf(position);
+    if (liveKey == null || sessionEnd == null || sessionTime == null) {
+      await _player.seekToLocal(_nativeOf(position));
       return;
     }
-    _reloading = true;
+    final requestId = _requestId;
+    _serverSeeking = true;
+    var loaded = false;
+    ReplayDebugLog.write(
+      'server-seek sessionTime=$sessionTime end=$sessionEnd '
+      'pos=${position.inSeconds}s offset=${_positionOffset.inSeconds}s',
+    );
     try {
       final res = await LiveHttp.getLiveReplayStream(
         liveUid: widget.mid,
         liveKey: liveKey,
-        startTime: startTime,
-        endTime: endTime,
+        startTime: sessionTime,
+        endTime: sessionEnd,
       );
-      if (!mounted) {
+      if (!mounted || requestId != _requestId) {
         return;
       }
       if (res case Success(:final response)) {
         final streams = _streamsOf(response.list);
-        ReplayDebugLog.write(
-          'reload-stream-ok fragments=${streams.length} '
-          'ranges=${streams.map((e) => '${e.startTime}-${e.endTime}').join(',')}',
-        );
         if (streams.isNotEmpty) {
+          final offset = _offsetOfSessionTime(
+            streams.first.startTime ?? sessionTime,
+          );
+          ReplayDebugLog.write(
+            'server-seek streams=${streams.length} '
+            'range=${streams.first.startTime}-${streams.last.endTime} '
+            'offset=${offset.inSeconds}s',
+          );
           await _player.setDataSource(
             NetworkSource(
               videoSource: _buildSource(streams),
               audioSource: null,
             ),
-            seekTo: position,
             autoplay: false,
-            duration: _timelineDuration(streams, item),
+            duration: _timelineTotal > Duration.zero ? _timelineTotal : null,
+            positionOffset: offset,
             isVertical: false,
             autoFullScreenFlag: false,
           );
-          ReplayDebugLog.attachPlayer(_player);
-          ReplayDebugLog.write(
-            ReplayDebugLog.snapshot(_player, 'reload-after-setDataSource'),
-          );
-          if (mounted) {
-            await _player.play();
+          if (!mounted || requestId != _requestId) {
+            return;
           }
+          _positionOffset = offset;
+          loaded = true;
+          ReplayDebugLog.write(
+            ReplayDebugLog.snapshot(_player, 'server-seek-loaded'),
+          );
+          setState(() => _initialized = true);
+          await _player.play();
+          ReplayDebugLog.write(
+            'server-seek done uiPos=${_player.position.value}s',
+          );
+        } else {
+          ReplayDebugLog.write('server-seek empty');
         }
       } else {
-        ReplayDebugLog.write('reload-stream-error $res');
+        ReplayDebugLog.write('server-seek error=$res');
       }
     } catch (e) {
-      // 重载失败保持当前播放状态，避免打断
-      ReplayDebugLog.write('reload-exception $e');
+      ReplayDebugLog.write('server-seek exception=$e');
     } finally {
-      _reloading = false;
-      ReplayDebugLog.write('reload-end target=$position');
+      _serverSeeking = false;
     }
+    if (!mounted || requestId != _requestId) {
+      return;
+    }
+    // 加载过程中用户又拖动了，按最新目标继续取流
+    final pending = _pendingSeek;
+    _pendingSeek = null;
+    if (pending != null && pending != position) {
+      await _serverSeek(pending);
+      return;
+    }
+    if (!loaded) {
+      // 服务端取流失败时退回本地跳转，至少不让进度条卡住
+      await _player.seekToLocal(_nativeOf(position));
+    }
+  }
+
+  /// 播放器卡顿或本地 seek 失败时，按目标位置重新取流
+  Future<void> _reloadAt(Duration? nativePosition) async {
+    if (!mounted || _serverSeeking) {
+      return;
+    }
+    final native = nativePosition ??
+        _player.videoPlayerController?.state.position ??
+        Duration.zero;
+    final absolute = _clampPosition(_positionOffset + native);
+    ReplayDebugLog.write(
+      'reload native=${native.inSeconds}s absolute=${absolute.inSeconds}s',
+    );
+    await _serverSeek(absolute);
   }
 
   @override

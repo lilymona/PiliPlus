@@ -92,6 +92,14 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
   final RxInt position = RxInt(0);
   final RxInt seekPosition = RxInt(0);
+
+  /// 当前播放流在整场时间轴上的起点。
+  /// 直播回放走服务端 seek 时，新流从目标位置开始，UI 位置需要加上这个偏移。
+  Duration positionOffset = Duration.zero;
+
+  /// 接管 seek 请求（直播回放用服务端重新取流代替本地跳转）。
+  /// 返回 true 表示外部已处理，不再执行本地 seek。
+  Future<bool> Function(Duration position)? onSeekRequest;
   int get progress =>
       isSeeking.value && hoverDx == null ? seekPosition.value : position.value;
 
@@ -719,6 +727,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     int? width,
     int? height,
     Duration? duration,
+    // 当前流在整场时间轴上的起点（直播回放服务端 seek）
+    Duration positionOffset = Duration.zero,
     // 方向
     bool? isVertical,
     // 记录历史记录
@@ -737,6 +747,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     try {
       _processing = true;
       this.isLive = isLive;
+      this.positionOffset = positionOffset;
       _videoType = videoType ?? VideoType.ugc;
       this.width = width;
       this.height = height;
@@ -788,8 +799,12 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         return;
       }
 
-      updateDuration(duration ?? _videoPlayerController!.state.duration);
-      position.value = buffered.value = seekTo?.inSeconds ?? 0;
+      updateDuration(
+        duration ??
+            positionOffset + _videoPlayerController!.state.duration,
+      );
+      position.value = buffered.value =
+          positionOffset.inSeconds + (seekTo?.inSeconds ?? 0);
 
       dataStatus.value = .loaded;
 
@@ -1106,10 +1121,10 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
       /// position
       stream.position.listen((Duration position) {
-        final posInSeconds = position.inSeconds;
+        final posInSeconds = positionOffset.inSeconds + position.inSeconds;
 
         if (posInSeconds != this.position.value) {
-          if (posInSeconds == 0 && playerStatus.isPlaying) {
+          if (position.inSeconds == 0 && playerStatus.isPlaying) {
             _updatePlaybackState(position: position);
           }
 
@@ -1123,11 +1138,11 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         }
       }),
       stream.duration.listen((Duration duration) {
-        updateDuration(duration);
+        updateDuration(positionOffset + duration);
         _updateIOSPip();
       }),
       stream.buffer.listen((Duration buffer) {
-        buffered.value = buffer.inSeconds;
+        buffered.value = positionOffset.inSeconds + buffer.inSeconds;
       }),
       stream.buffering.listen((bool buffering) {
         isBuffering.value = buffering;
@@ -1226,6 +1241,18 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     _heartDuration = position.inSeconds;
     lastSeekTarget = position;
     _lastSeekAt = DateTime.now();
+
+    final handler = onSeekRequest;
+    if (handler != null && await handler(position)) {
+      return;
+    }
+    await seekToLocal(position);
+  }
+
+  /// 直接交给播放器本地跳转（不经过 onSeekRequest）。
+  /// 注意：这里的位置是当前播放流的原生时间轴位置（不含 positionOffset）。
+  Future<void> seekToLocal(Duration position) async {
+    if (_playerCount == 0) return;
 
     danmakuController?.clear();
     try {
@@ -1372,6 +1399,10 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   Duration _recoverPosition(Duration fallback) {
     final state = _videoPlayerController?.state;
     final target = recentSeekTarget;
+    // 回放流是整场时间轴的一段，lastSeekTarget 与原生 duration 不同轴，不能互相比对
+    if (positionOffset > Duration.zero) {
+      return fallback;
+    }
     if (state == null || target == null || state.duration <= Duration.zero) {
       return fallback;
     }
@@ -1610,12 +1641,16 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   }
 
   void onForward(Duration duration) {
-    onForwardBackward(videoPlayerController!.state.position + duration);
+    onForwardBackward(_currentPosition + duration);
   }
 
   void onBackward(Duration duration) {
-    onForwardBackward(videoPlayerController!.state.position - duration);
+    onForwardBackward(_currentPosition - duration);
   }
+
+  /// 当前位置（整场时间轴，含 positionOffset）
+  Duration get _currentPosition =>
+      positionOffset + (videoPlayerController?.state.position ?? Duration.zero);
 
   void multiBackwardStart([_]) {
     isSeeking.value = true;
@@ -1633,7 +1668,10 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
   void onForwardBackward(Duration duration) {
     seekTo(
-      duration.clamp(Duration.zero, videoPlayerController!.state.duration),
+      duration.clamp(
+        Duration.zero,
+        positionOffset + videoPlayerController!.state.duration,
+      ),
     ).whenComplete(play);
   }
 
@@ -1890,6 +1928,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     _seekCheckTimer?.cancel();
     _seekCheckTimer = null;
     onReload = null;
+    onSeekRequest = null;
     // _position.close();
     // _playerEventSubs?.cancel();
     // _sliderPosition.close();
