@@ -763,6 +763,11 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       }
       // 加载新资源不算从暂停中恢复
       _cancelStallTimer();
+      _seekCheckTimer?.cancel();
+      _seekCheckTimer = null;
+      _seekCheckAttempts = 0;
+      lastSeekTarget = null;
+      _lastSeekAt = null;
       _pausedAt = null;
 
       if (_playerCount == 0) {
@@ -975,22 +980,23 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     );
   }
 
-  Future<void>? refreshPlayer() {
+  Future<void>? refreshPlayer([Duration? position]) {
     if (dataSource is FileSource) {
       return null;
     }
     if (_videoPlayerController case final ctr? when (ctr.current.isNotEmpty)) {
+      final start = position ?? ctr.state.position;
       var media = ctr.current.last;
-      if (!isLive) media = media.copyWith(start: ctr.state.position);
+      if (!isLive) media = media.copyWith(start: start);
       return ctr.open(media, play: true);
     }
     return null;
   }
 
   /// 优先重新获取播放地址，避免复用已失效的链接
-  Future<void>? _reloadPlayer() {
+  Future<void>? _reloadPlayer([Duration? position]) {
     final reload = isLive ? null : onReload;
-    return reload != null ? reload() : refreshPlayer();
+    return reload != null ? reload(position) : refreshPlayer(position);
   }
 
   // 开始播放
@@ -1218,6 +1224,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     if (_playerCount == 0) return;
 
     _heartDuration = position.inSeconds;
+    lastSeekTarget = position;
+    _lastSeekAt = DateTime.now();
 
     danmakuController?.clear();
     try {
@@ -1225,6 +1233,11 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       _updateIOSPip(position);
     } catch (e) {
       if (kDebugMode) debugPrint('seek failed: $e');
+    }
+    _scheduleSeekCheck(position);
+    // 跳转后重新计算卡住检测的基准位置，避免误判
+    if (_stallMonitorUntil != null && playerStatus.isPlaying) {
+      _startStallTimer();
     }
   }
 
@@ -1250,7 +1263,27 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   }
 
   /// 播放器卡住时的兜底重载（重新获取播放地址并重新初始化）
-  Future<void> Function()? onReload;
+  /// 参数为期望恢复到的位置，为 null 时使用播放器当前位置
+  Future<void> Function(Duration? position)? onReload;
+
+  /// 最近一次跳转目标，用于在跳转失败时按正确的进度重新拉流
+  Duration? lastSeekTarget;
+  DateTime? _lastSeekAt;
+
+  /// 最近一次跳转（15 秒内）的目标位置。
+  /// 只在这个窗口内才认为“停在结尾”是跳转失败导致的
+  Duration? get recentSeekTarget {
+    final at = _lastSeekAt;
+    if (at == null ||
+        DateTime.now().difference(at) > const Duration(seconds: 15)) {
+      return null;
+    }
+    return lastSeekTarget;
+  }
+
+  Timer? _seekCheckTimer;
+  int _seekCheckAttempts = 0;
+  bool _seekCheckStale = false;
 
   Timer? _stallTimer;
   int _stallPosition = 0;
@@ -1268,6 +1301,86 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     _stallTimer?.cancel();
     _stallTimer = null;
     _stallMonitorUntil = null;
+  }
+
+  /// 跳转后确认是否真正落到目标位置。
+  /// 长时间暂停后连接失效时，mpv 的 seek 可能直接走到流末尾（EOF），
+  /// 此时按跳转目标重新拉流，避免进度条被卡在结尾。
+  void _scheduleSeekCheck(Duration target) {
+    _seekCheckTimer?.cancel();
+    _seekCheckAttempts = 0;
+    // 记录发起跳转时连接是否已经因长时间暂停而失效
+    final pausedAt = _pausedAt;
+    _seekCheckStale =
+        pausedAt != null &&
+        DateTime.now().difference(pausedAt) >= const Duration(seconds: 10);
+    _seekCheckTimer = Timer(
+      const Duration(seconds: 3),
+      () => _checkSeekLanded(target),
+    );
+  }
+
+  void _checkSeekLanded(Duration target) async {
+    _seekCheckTimer = null;
+    final ctr = _videoPlayerController;
+    if (_playerCount == 0 || ctr == null || _isStallReloading) return;
+    final state = ctr.state;
+    final dur = state.duration;
+    if (dur <= Duration.zero) return;
+
+    // 目标本身就在结尾时，跳转到结尾是正常行为
+    if (dur - target <= const Duration(seconds: 2)) return;
+    if ((state.position - target).abs() <= const Duration(seconds: 3)) {
+      // 已落到目标位置
+      return;
+    }
+
+    _seekCheckAttempts++;
+    final posNearEnd = dur - state.position <= const Duration(seconds: 2);
+    // 位置停在流末尾，或长暂停后连接失效导致跳转始终不生效
+    final failed =
+        state.completed ||
+        (posNearEnd && !isBuffering.value) ||
+        (_seekCheckStale && _seekCheckAttempts >= 2);
+    if (failed) {
+      _isStallReloading = true;
+      final wasPlaying = playerStatus.isPlaying;
+      try {
+        if (kDebugMode) {
+          debugPrint('seek to $target landed at ${state.position}, reloading');
+        }
+        final future = _reloadPlayer(target);
+        if (future != null) await future;
+        if (!wasPlaying) await pause(notify: false);
+      } catch (e) {
+        if (kDebugMode) debugPrint('reload after seek failed: $e');
+      } finally {
+        _isStallReloading = false;
+      }
+      return;
+    }
+
+    // 位置尚未更新（可能仍在重连），稍后再确认一次
+    _seekCheckTimer = Timer(
+      const Duration(seconds: 5),
+      () => _checkSeekLanded(target),
+    );
+  }
+
+  /// 恢复播放时应使用的位置：若当前位置异常停在结尾而跳转目标不在结尾，
+  /// 说明位置已被 EOF 污染，回退到跳转目标
+  Duration _recoverPosition(Duration fallback) {
+    final state = _videoPlayerController?.state;
+    final target = recentSeekTarget;
+    if (state == null || target == null || state.duration <= Duration.zero) {
+      return fallback;
+    }
+    final fallbackNearEnd =
+        state.duration - fallback <= const Duration(seconds: 2);
+    final targetNearEnd =
+        state.duration - target <= const Duration(seconds: 2);
+    if (fallbackNearEnd && !targetNearEnd) return target;
+    return fallback;
   }
 
   /// 长时间暂停后 CDN 连接被断开时，mpv 可能停留在 playing 状态但不再推进，
@@ -1296,7 +1409,9 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       if (kDebugMode) {
         debugPrint('player stalled at ${positionInMilliseconds}ms, reloading');
       }
-      final future = _reloadPlayer();
+      final future = _reloadPlayer(
+        _recoverPosition(Duration(milliseconds: _stallPosition)),
+      );
       if (future != null) {
         await future;
       }
@@ -1772,6 +1887,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     }
     _timer?.cancel();
     _cancelStallTimer();
+    _seekCheckTimer?.cancel();
+    _seekCheckTimer = null;
     onReload = null;
     // _position.close();
     // _playerEventSubs?.cancel();

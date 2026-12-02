@@ -437,7 +437,7 @@ class VideoDetailController extends GetxController
           : 0,
     );
 
-    plPlayerController.onReload = reloadVideo;
+    plPlayerController.onReload = (position) => reloadVideo(startAt: position);
   }
 
   Future<void> getMediaList({
@@ -744,10 +744,27 @@ class VideoDetailController extends GetxController
   }
 
   /// 重新获取播放地址并重新初始化播放器，保留当前进度
-  Future<void> reloadVideo() async {
+  /// [startAt] 用于指定恢复位置（例如跳转失败时按跳转目标恢复）
+  Future<void> reloadVideo({Duration? startAt}) async {
     if (isClosed || isQuerying) return;
-    playedTime =
-        plPlayerController.videoPlayerController?.state.position ?? playedTime;
+    final state = plPlayerController.videoPlayerController?.state;
+    var position = startAt ?? state?.position ?? playedTime;
+    // 位置异常停在流末尾时回退到最后一次跳转目标，
+    // 避免重载后又从结尾开始（长暂停后连接失效的常见表现）
+    if (startAt == null &&
+        state != null &&
+        state.duration > Duration.zero &&
+        position != null &&
+        state.duration - position <= const Duration(seconds: 2)) {
+      final target = plPlayerController.recentSeekTarget;
+      if (target != null &&
+          state.duration - target > const Duration(seconds: 2)) {
+        position = target;
+      }
+    }
+    playedTime = position;
+    // 重载时以 playedTime 为准，忽略首次加载时的默认进度
+    defaultST = null;
     _autoPlay.value = true;
     // 长时间暂停后原生视频输出可能已失效，强制重建 Player/VideoController
     plPlayerController.requestPlayerRecreate();
