@@ -60,10 +60,6 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
   bool _loading = true;
   bool _serverSeeking = false;
   Duration? _pendingSeek;
-  // 仅当双实例预加载失败、退回单实例换源时使用的过渡层
-  bool _swappingSource = false;
-  Timer? _swapHideTimer;
-  StreamSubscription<Duration>? _firstFrameSub;
   bool _showReplayList = false;
   int _requestId = 0;
 
@@ -127,8 +123,6 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
   void dispose() {
     _requestId++;
     _fullscreenSub?.cancel();
-    _firstFrameSub?.cancel();
-    _swapHideTimer?.cancel();
     _player.dispose();
     ReplayDebugLog.dispose();
     Get.delete<VideoDetailController>(tag: _heroTag);
@@ -383,7 +377,8 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
     final requestId = _requestId;
     _serverSeeking = true;
     var loaded = false;
-    var watching = false;
+    // 旧实例停在当前帧，并显示播放器自带加载指示器
+    _player.beginSwapLoading();
     ReplayDebugLog.write(
       'server-seek sessionTime=$sessionTime end=$sessionEnd '
       'pos=${position.inSeconds}s offset=${_positionOffset.inSeconds}s',
@@ -430,8 +425,7 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
               'server-seek done(swap) uiPos=${_player.position.value}s',
             );
           } else {
-            // 预加载失败时退回单实例换源，并用最近帧过渡
-            _startSwapTransition();
+            // 预加载失败时退回单实例换源
             await _player.setDataSource(
               source,
               autoplay: false,
@@ -445,8 +439,6 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
             }
             _positionOffset = offset;
             loaded = true;
-            _watchFirstFrame();
-            watching = true;
             ReplayDebugLog.write(
               ReplayDebugLog.snapshot(_player, 'server-seek-loaded'),
             );
@@ -466,9 +458,6 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
       ReplayDebugLog.write('server-seek exception=$e');
     } finally {
       _serverSeeking = false;
-      if (!watching) {
-        _hideSwapFrame();
-      }
     }
     if (!mounted || requestId != _requestId) {
       return;
@@ -482,75 +471,10 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
     }
     if (!loaded) {
       // 服务端取流失败时退回本地跳转，至少不让进度条卡住
+      _player.endSwapLoading();
       await _player.seekToLocal(_nativeOf(position));
+      unawaited(_player.play());
     }
-  }
-
-  /// 换流开始：盖上封面图过渡（仅预加载失败时的兜底路径）
-  void _startSwapTransition() {
-    _swapHideTimer?.cancel();
-    _firstFrameSub?.cancel();
-    _swappingSource = true;
-    setState(() {});
-  }
-
-  /// 等新流位置开始推进（首帧出来）再撤掉过渡层
-  void _watchFirstFrame() {
-    _firstFrameSub?.cancel();
-    final stream = _player.videoPlayerController?.stream.position;
-    _firstFrameSub = stream?.listen((position) {
-      if (position > Duration.zero) {
-        _hideSwapFrame();
-      }
-    });
-    _swapHideTimer?.cancel();
-    // 兜底，避免异常情况下过渡层一直盖着
-    _swapHideTimer = Timer(const Duration(seconds: 20), _hideSwapFrame);
-  }
-
-  void _hideSwapFrame() {
-    _firstFrameSub?.cancel();
-    _firstFrameSub = null;
-    _swapHideTimer?.cancel();
-    _swapHideTimer = null;
-    if (!mounted || !_swappingSource) {
-      return;
-    }
-    setState(() => _swappingSource = false);
-  }
-
-  /// 兜底过渡层：封面图 > 纯色遮罩
-  Widget _buildSwapOverlay() {
-    final cover = _currentItem.cover;
-    Widget backdrop;
-    if (cover != null && cover.isNotEmpty) {
-      backdrop = NetworkImgLayer(
-        src: cover,
-        width: double.infinity,
-        height: double.infinity,
-        fit: BoxFit.cover,
-      );
-    } else {
-      backdrop = const ColoredBox(color: Colors.black54);
-    }
-    return Positioned.fill(
-      child: IgnorePointer(
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            backdrop,
-            const ColoredBox(color: Colors.black26),
-            const Center(
-              child: SizedBox(
-                width: 26,
-                height: 26,
-                child: CircularProgressIndicator(strokeWidth: 2.4),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
   }
 
   /// 播放器卡顿或本地 seek 失败时，按目标位置重新取流
@@ -614,7 +538,6 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
                               ),
                             ),
                           ),
-                        if (_swappingSource) _buildSwapOverlay(),
                         if (_loading)
                           const Positioned.fill(
                             child: ColoredBox(

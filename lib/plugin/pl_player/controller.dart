@@ -1002,6 +1002,17 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     'video-rotate': ?rotate?.toString(),
   };
 
+  /// 服务端换流开始：旧实例停在当前帧，并显示播放器自带的加载指示器
+  void beginSwapLoading() {
+    _videoPlayerController?.pause();
+    dataStatus.value = DataStatus.loading;
+  }
+
+  /// 换流失败回退本地跳转时恢复加载状态
+  void endSwapLoading() {
+    dataStatus.value = DataStatus.loaded;
+  }
+
   /// 双实例换源：新实例先静音加载并播放，等首帧就绪后再整体切换纹理，
   /// 旧实例在切换瞬间暂停、稍后释放，画面上不会出现黑帧。
   Future<bool> preloadAndSwap({
