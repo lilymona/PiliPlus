@@ -15,7 +15,6 @@ import 'package:PiliPlus/models_new/video/video_detail/episode.dart'
     show BaseEpisodeItem;
 import 'package:PiliPlus/models_new/video/video_detail/stat_detail.dart';
 import 'package:PiliPlus/pages/common/common_intro_controller.dart';
-import 'package:PiliPlus/pages/live_replay_player/replay_debug_log.dart';
 import 'package:PiliPlus/pages/video/controller.dart';
 import 'package:PiliPlus/pages/video/widgets/header_control.dart'
     show TimeBatteryMixin;
@@ -26,7 +25,6 @@ import 'package:PiliPlus/plugin/pl_player/view/view.dart';
 import 'package:PiliPlus/utils/date_utils.dart';
 import 'package:PiliPlus/utils/duration_utils.dart';
 import 'package:PiliPlus/utils/page_utils.dart';
-import 'package:PiliPlus/utils/utils.dart';
 import 'package:flutter_smart_dialog/flutter_smart_dialog.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import 'package:get/get.dart';
@@ -77,7 +75,6 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
   @override
   void initState() {
     super.initState();
-    ReplayDebugLog.init();
     _currentIndex = widget.initialIndex;
     _heroTag =
         'liveReplay_${widget.mid}_${DateTime.now().microsecondsSinceEpoch}';
@@ -125,7 +122,6 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
     _requestId++;
     _fullscreenSub?.cancel();
     _player.dispose();
-    ReplayDebugLog.dispose();
     Get.delete<VideoDetailController>(tag: _heroTag);
     super.dispose();
   }
@@ -138,10 +134,6 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
     final liveKey = item.liveKey;
     final startTime = item.startTime;
     final endTime = item.endTime;
-    ReplayDebugLog.section(
-      'play index=$index title=${item.title} liveKey=$liveKey '
-      'range=$startTime-$endTime sessionDuration=${item.duration}',
-    );
     if (liveKey == null || startTime == null || endTime == null) {
       SmartDialog.showToast('该回放缺少播放信息');
       return;
@@ -169,9 +161,6 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
         _timelineStreams = streams;
         _timelineTotal = total;
         _positionOffset = Duration.zero;
-        ReplayDebugLog.write(
-          'play index=$index fragments=${streams.length} total=${total.inSeconds}s',
-        );
         try {
           await _player.setDataSource(
             NetworkSource(
@@ -193,12 +182,8 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
           });
           await _player.play();
           return;
-        } catch (e) {
-          ReplayDebugLog.write('play-error $e');
-        }
+        } catch (_) {}
       }
-    } else {
-      ReplayDebugLog.write('stream-api-error $res');
     }
     if (!mounted || requestId != _requestId) {
       return;
@@ -283,14 +268,8 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
     if (_serverSeeking) {
       // 正在重新取流，记下最新目标，加载完成后继续跳转
       _pendingSeek = absolute;
-      ReplayDebugLog.write('seek pos=${absolute.inSeconds}s -> queued');
       return true;
     }
-    ReplayDebugLog.write(
-      'seek pos=${absolute.inSeconds}s offset=${_positionOffset.inSeconds}s '
-      'native=${nativeTarget.inSeconds}s cacheEnd=${cacheEnd?.inSeconds} '
-      'cur=${nativePos.inSeconds}s -> ${inCache ? 'local' : 'server'}',
-    );
     if (inCache) {
       await _player.seekToLocal(nativeTarget);
       // 拖动后保持控件可见，避免进度条/按钮立即隐藏
@@ -381,10 +360,6 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
     var loaded = false;
     // 旧实例停在当前帧，并显示播放器自带加载指示器
     _player.beginSwapLoading();
-    ReplayDebugLog.write(
-      'server-seek sessionTime=$sessionTime end=$sessionEnd '
-      'pos=${position.inSeconds}s offset=${_positionOffset.inSeconds}s',
-    );
     try {
       final res = await LiveHttp.getLiveReplayStream(
         liveUid: widget.mid,
@@ -400,11 +375,6 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
         if (streams.isNotEmpty) {
           final offset = _offsetOfSessionTime(
             streams.first.startTime ?? sessionTime,
-          );
-          ReplayDebugLog.write(
-            'server-seek streams=${streams.length} '
-            'range=${streams.first.startTime}-${streams.last.endTime} '
-            'offset=${offset.inSeconds}s',
           );
           final source = NetworkSource(
             videoSource: _buildSource(streams),
@@ -423,9 +393,6 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
             _positionOffset = offset;
             loaded = true;
             setState(() => _initialized = true);
-            ReplayDebugLog.write(
-              'server-seek done(swap) uiPos=${_player.position.value}s',
-            );
           } else {
             // 预加载失败时退回单实例换源
             await _player.setDataSource(
@@ -441,23 +408,12 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
             }
             _positionOffset = offset;
             loaded = true;
-            ReplayDebugLog.write(
-              ReplayDebugLog.snapshot(_player, 'server-seek-loaded'),
-            );
             setState(() => _initialized = true);
             await _player.play(hideControls: false);
-            ReplayDebugLog.write(
-              'server-seek done(fallback) uiPos=${_player.position.value}s',
-            );
           }
-        } else {
-          ReplayDebugLog.write('server-seek empty');
         }
-      } else {
-        ReplayDebugLog.write('server-seek error=$res');
       }
-    } catch (e) {
-      ReplayDebugLog.write('server-seek exception=$e');
+    } catch (_) {
     } finally {
       _serverSeeking = false;
     }
@@ -488,9 +444,6 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
         _player.videoPlayerController?.state.position ??
         Duration.zero;
     final absolute = _clampPosition(_positionOffset + native);
-    ReplayDebugLog.write(
-      'reload native=${native.inSeconds}s absolute=${absolute.inSeconds}s',
-    );
     await _serverSeek(absolute);
   }
 
@@ -641,11 +594,6 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
     );
   }
 
-  void _copyDebugLog() {
-    Utils.copyText(ReplayDebugLog.read(), needToast: false);
-    SmartDialog.showToast('诊断日志已复制');
-  }
-
   Widget _buildSidebar(
     BuildContext context,
     ColorScheme colorScheme, {
@@ -675,11 +623,6 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
                       fontSize: 12,
                       color: colorScheme.outline,
                     ),
-                  ),
-                  IconButton(
-                    tooltip: '复制诊断日志',
-                    onPressed: _copyDebugLog,
-                    icon: const Icon(Icons.bug_report_outlined, size: 18),
                   ),
                   if (showClose)
                     IconButton(

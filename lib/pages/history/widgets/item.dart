@@ -137,7 +137,6 @@ class HistoryItem extends StatelessWidget {
                       ),
                     ),
                   if (business == 'live' &&
-                      item.liveStatus != 1 &&
                       item.authorMid != null &&
                       (LiveHttp.getCachedLiveReplayAvailability(
                             item.authorMid!,
