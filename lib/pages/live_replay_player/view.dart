@@ -496,8 +496,13 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
   @override
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
+    final screenWidth = MediaQuery.sizeOf(context).width;
+    // 窄屏（手机）不做并排：列表改为可切换的全宽浮层
+    final isNarrow = screenWidth < 600;
     return Obx(() {
       final isFullScreen = _player.isFullScreen.value;
+      final inlineSidebar = !isFullScreen && !isNarrow;
+      final overlaySidebar = !inlineSidebar && _showReplayList;
       return popScope(
         canPop: !isFullScreen,
         onPopInvokedWithResult: _player.onPopInvokedWithResult,
@@ -509,7 +514,7 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
                 left: 0,
                 top: 0,
                 bottom: 0,
-                right: isFullScreen ? 0 : 280,
+                right: inlineSidebar ? 280 : 0,
                 child: LayoutBuilder(
                   builder: (context, constraints) {
                     return Stack(
@@ -579,8 +584,8 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
                   },
                 ),
               ),
-              // 全屏选集浮层与普通视频页一致：点击播放器空白处关闭
-              if (isFullScreen && _showReplayList)
+              // 浮层状态下点击播放器空白处关闭（与普通视频页一致）
+              if (overlaySidebar)
                 Positioned.fill(
                   child: ModalBarrier(
                     color: Colors.transparent,
@@ -592,16 +597,16 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
                     },
                   ),
                 ),
-              if (!isFullScreen || _showReplayList)
+              if (inlineSidebar || _showReplayList)
                 Positioned(
                   right: 0,
                   top: 0,
                   bottom: 0,
-                  width: 280,
+                  width: isNarrow ? screenWidth : 280,
                   child: _buildSidebar(
                     context,
                     colorScheme,
-                    showClose: isFullScreen,
+                    showClose: overlaySidebar,
                   ),
                 ),
             ],

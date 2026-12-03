@@ -1,5 +1,4 @@
 import 'package:PiliPlus/common/widgets/custom_icon.dart';
-import 'package:PiliPlus/http/live.dart';
 import 'package:PiliPlus/http/user.dart';
 import 'package:PiliPlus/http/video.dart';
 import 'package:PiliPlus/models/home/rcmd/result.dart';
@@ -10,7 +9,6 @@ import 'package:PiliPlus/pages/search/widgets/search_text.dart';
 import 'package:PiliPlus/pages/video/ai_conclusion/view.dart';
 import 'package:PiliPlus/pages/video/introduction/ugc/controller.dart';
 import 'package:PiliPlus/utils/accounts.dart';
-import 'package:PiliPlus/utils/page_utils.dart';
 import 'package:PiliPlus/utils/storage_pref.dart';
 import 'package:PiliPlus/utils/utils.dart';
 import 'package:flutter_smart_dialog/flutter_smart_dialog.dart';
@@ -41,10 +39,6 @@ class VideoPopupMenu extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final ownerMid = videoItem.owner.mid;
-    if (ownerMid != null) {
-      LiveHttp.fetchLiveReplayAvailability(ownerMid);
-    }
     return PopupMenuButton(
       padding: EdgeInsets.zero,
       icon: Icon(
@@ -102,14 +96,6 @@ class VideoPopupMenu extends StatelessWidget {
                     const Icon(MdiIcons.accountCircleOutline, size: 16),
                     () => Get.toNamed('/member?mid=${videoItem.owner.mid}'),
                   ),
-                  if (ownerMid != null &&
-                      (LiveHttp.getCachedLiveReplayAvailability(ownerMid) ??
-                          false))
-                    _VideoCustomAction(
-                      '观看回放',
-                      const Icon(MdiIcons.playCircleOutline, size: 16),
-                      () => PageUtils.toMemberLiveReplay(videoItem.owner.mid),
-                    ),
                   _VideoCustomAction(
                     '不感兴趣',
                     const Icon(MdiIcons.thumbDownOutline, size: 16),

@@ -150,7 +150,7 @@ class HistoryItem extends StatelessWidget {
                         children: [
                           Icon(Icons.play_circle_outline, size: 16),
                           SizedBox(width: 6),
-                          Text('观看回放', style: TextStyle(fontSize: 13)),
+                          Text('查看回放', style: TextStyle(fontSize: 13)),
                         ],
                       ),
                     ),
