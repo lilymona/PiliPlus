@@ -1067,7 +1067,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         newPlayer,
         PlatformUtils.isMobile ? Pref.playerVolume / 100 : volume.value,
       );
-      await play();
+      // 换流完成后保持控件可见，隐藏交给自动隐藏计时器
+      await play(hideControls: false);
       return true;
     } catch (e) {
       if (kDebugMode) debugPrint('preloadAndSwap failed: $e');

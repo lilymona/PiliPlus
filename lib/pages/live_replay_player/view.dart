@@ -292,7 +292,8 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
     );
     if (inCache) {
       await _player.seekToLocal(nativeTarget);
-      unawaited(_player.play());
+      // 拖动后保持控件可见，避免进度条/按钮立即隐藏
+      unawaited(_player.play(hideControls: false));
       return true;
     }
     await _serverSeek(absolute);
@@ -443,7 +444,7 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
               ReplayDebugLog.snapshot(_player, 'server-seek-loaded'),
             );
             setState(() => _initialized = true);
-            await _player.play();
+            await _player.play(hideControls: false);
             ReplayDebugLog.write(
               'server-seek done(fallback) uiPos=${_player.position.value}s',
             );
