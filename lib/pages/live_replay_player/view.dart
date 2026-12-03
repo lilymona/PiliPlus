@@ -19,6 +19,7 @@ import 'package:PiliPlus/pages/live_replay_player/replay_debug_log.dart';
 import 'package:PiliPlus/pages/video/controller.dart';
 import 'package:PiliPlus/pages/video/widgets/header_control.dart'
     show TimeBatteryMixin;
+import 'package:PiliPlus/pages/video/widgets/player_focus.dart';
 import 'package:PiliPlus/plugin/pl_player/controller.dart';
 import 'package:PiliPlus/plugin/pl_player/models/data_source.dart';
 import 'package:PiliPlus/plugin/pl_player/view/view.dart';
@@ -506,9 +507,10 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
       return popScope(
         canPop: !isFullScreen,
         onPopInvokedWithResult: _player.onPopInvokedWithResult,
-        child: Scaffold(
-          backgroundColor: Colors.black,
-          body: Stack(
+        child: _withKeyboard(
+          Scaffold(
+            backgroundColor: Colors.black,
+            body: Stack(
             children: [
               Positioned(
                 left: 0,
@@ -611,9 +613,32 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
                 ),
             ],
           ),
+          ),
         ),
       );
     });
+  }
+
+  /// 与视频详情页一致：复用 PlayerFocus 的键盘快捷键处理
+  Widget _withKeyboard(Widget child) {
+    if (!_player.keyboardControl) {
+      return child;
+    }
+    return PlayerFocus(
+      plPlayerController: _player,
+      introController: _introController,
+      onSendDanmaku: () {},
+      canPlay: () {
+        if (!_initialized) {
+          _play(_currentIndex);
+          return false;
+        }
+        return true;
+      },
+      onSkipSegment: () => false,
+      onRefresh: () => _play(_currentIndex),
+      child: child,
+    );
   }
 
   void _copyDebugLog() {

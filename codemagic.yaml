@@ -77,6 +77,76 @@ workflows:
     artifacts:
       - PiliPlus_macos_*.dmg
 
+  # iOS 不签名构建：产出可归档的未签名 ipa，仅用于验证编译与分发测试。
+  # 注意：要安装到真机，还需要 Apple 开发者证书与描述文件（Codemagic 中配置
+  # signing certificate / provisioning profile，或改为带签名的 archive 导出）。
+  ios-unsigned:
+    name: iOS Unsigned
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    environment:
+      flutter: "3.47.9"
+      xcode: "26.6"
+
+    triggering:
+      events:
+        - tag
+      tag_patterns:
+        - pattern: "v*"
+          include: true
+
+    scripts:
+      - name: Checkout info
+        script: |
+          if [ -f .git/shallow ]; then git fetch --unshallow; fi
+          echo "CM_BUILD_DIR=$CM_BUILD_DIR"
+          git log -1 --format='%H %s'
+
+      - name: Ensure PowerShell
+        script: |
+          if ! command -v pwsh >/dev/null 2>&1; then
+            brew install powershell/tap/powershell
+          fi
+          pwsh --version
+
+      - name: Set and extract version
+        script: |
+          export GITHUB_WORKSPACE="$CM_BUILD_DIR"
+          export GITHUB_ENV="$CM_ENV"
+          pwsh -NoProfile -File lib/scripts/build.ps1
+          cat "$CM_ENV"
+
+      - name: Apply patch
+        script: |
+          export GITHUB_WORKSPACE="$CM_BUILD_DIR"
+          export FLUTTER_ROOT="${FLUTTER_ROOT:-$(dirname "$(dirname "$(command -v flutter)")")}"
+          pwsh -NoProfile -File lib/scripts/patch.ps1 iOS
+
+      - name: Verify Xcode 26.6
+        script: |
+          xcodebuild -version
+          if ! xcodebuild -version | grep -q "Xcode 26.6"; then
+            echo "Xcode 26.6 is not active."
+            exit 1
+          fi
+
+      - name: Build iOS (unsigned)
+        script: |
+          test -n "$version" || { echo "version is empty"; exit 1; }
+          flutter --version
+          flutter build ios --release --no-codesign --dart-define-from-file=pili_release.json --no-pub
+          rm -rf Payload
+          ln -sf ./build/ios/iphoneos Payload
+          # 未签名 ipa：与 GitHub Actions 的 iOS workflow 保持一致
+          find Payload/Runner.app/Frameworks -type d -name "*.framework" \
+            -exec codesign --force --sign - --preserve-metadata=identifier,entitlements {} \;
+          zip -r9 "PiliPlus_ios_${version}.ipa" Payload/Runner.app
+          ls -l "PiliPlus_ios_${version}.ipa"
+
+    artifacts:
+      - PiliPlus_ios_*.ipa
+      - build/ios/archive/*.xcarchive
+
 # mac.yml 的 GitHub Release 步骤需要 token；如需在 tag 构建时同步创建 Release，
 # 在 Codemagic 配置 GITHUB_TOKEN 后取消下面注释：
 # publishing:
