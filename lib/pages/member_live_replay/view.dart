@@ -10,6 +10,7 @@ import 'package:PiliPlus/pages/common/common_list_controller.dart';
 import 'package:PiliPlus/pages/live_replay_player/view.dart';
 import 'package:PiliPlus/utils/date_utils.dart';
 import 'package:PiliPlus/utils/duration_utils.dart';
+import 'package:PiliPlus/utils/grid.dart';
 import 'package:PiliPlus/utils/page_utils.dart';
 import 'package:get/get.dart';
 import 'package:material_ui/material_ui.dart';
@@ -92,11 +93,13 @@ class _MemberLiveReplayState extends State<MemberLiveReplay>
             MediaQuery.viewPaddingOf(context).bottom + 100,
           ),
           sliver: SliverGrid.builder(
-            gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+            gridDelegate: SliverGridDelegateWithExtentAndRatio(
               maxCrossAxisExtent: 224,
-              mainAxisExtent: 212,
               mainAxisSpacing: 8,
               crossAxisSpacing: 8,
+              childAspectRatio: Style.aspectRatio,
+              // 封面按比例 + 标题/日期文本区，避免固定高度在小屏上留白过大
+              mainAxisExtent: MediaQuery.textScalerOf(context).scale(72),
             ),
             itemCount: response.length,
             itemBuilder: (context, index) {

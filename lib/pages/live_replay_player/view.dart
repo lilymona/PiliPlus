@@ -474,9 +474,10 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
                               // 选集按钮只在全屏显示（非全屏宽屏由并排侧栏承担）
                               forceShowEpisodes: isFullScreen,
                               showEpisodes: ({required type, episodeType}) {
-                                // 复用视频详情页的切入动画面板
+                                // 复用视频详情页的切入动画面板，宽度与侧栏一致
                                 PageUtils.showVideoBottomSheet(
                                   context,
+                                  maxWidth: 280,
                                   child: Builder(
                                     builder: (sheetContext) => _buildSidebar(
                                       sheetContext,
