@@ -52,14 +52,12 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
   late final VideoDetailController _videoDetailController;
   late final PlPlayerController _player;
   late final _ReplayIntroController _introController;
-  StreamSubscription<bool>? _fullscreenSub;
 
   late int _currentIndex;
   bool _initialized = false;
   bool _loading = true;
   bool _serverSeeking = false;
   Duration? _pendingSeek;
-  bool _showReplayList = false;
   int _requestId = 0;
 
   // 整场回放的分段（用于把时间轴位置折算成服务端时间）
@@ -105,13 +103,6 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
     _player.onSeekRequest = _handleSeekRequest;
     _introController = _ReplayIntroController();
 
-    // 退出全屏时收起选集浮层，下次全屏默认隐藏
-    _fullscreenSub = _player.isFullScreen.listen((fullscreen) {
-      if (!fullscreen && _showReplayList && mounted) {
-        setState(() => _showReplayList = false);
-      }
-    });
-
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _play(widget.initialIndex);
     });
@@ -120,7 +111,6 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
   @override
   void dispose() {
     _requestId++;
-    _fullscreenSub?.cancel();
     _player.dispose();
     Get.delete<VideoDetailController>(tag: _heroTag);
     super.dispose();
@@ -178,7 +168,6 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
           setState(() {
             _initialized = true;
             _loading = false;
-            _showReplayList = false;
           });
           await _player.play();
           return;
@@ -451,12 +440,12 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
     final screenWidth = MediaQuery.sizeOf(context).width;
-    // 窄屏（手机）不做并排：列表改为可切换的全宽浮层
+    // 窄屏（手机）不做并排
     final isNarrow = screenWidth < 600;
     return Obx(() {
       final isFullScreen = _player.isFullScreen.value;
+      // 桌面宽屏非全屏时并排展示列表；窄屏与全屏不走并排
       final inlineSidebar = !isFullScreen && !isNarrow;
-      final overlaySidebar = !inlineSidebar && _showReplayList;
       return popScope(
         canPop: !isFullScreen,
         onPopInvokedWithResult: _player.onPopInvokedWithResult,
@@ -482,10 +471,19 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
                               plPlayerController: _player,
                               videoDetailController: _videoDetailController,
                               introController: _introController,
-                              forceShowEpisodes: true,
+                              // 选集按钮只在全屏显示（非全屏宽屏由并排侧栏承担）
+                              forceShowEpisodes: isFullScreen,
                               showEpisodes: ({required type, episodeType}) {
-                                setState(
-                                  () => _showReplayList = !_showReplayList,
+                                // 复用视频详情页的切入动画面板
+                                PageUtils.showVideoBottomSheet(
+                                  context,
+                                  child: Builder(
+                                    builder: (sheetContext) => _buildSidebar(
+                                      sheetContext,
+                                      colorScheme,
+                                      inSheet: true,
+                                    ),
+                                  ),
                                 );
                               },
                               headerControl: _ReplayHeader(
@@ -539,30 +537,14 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
                   },
                 ),
               ),
-              // 浮层状态下点击播放器空白处关闭（与普通视频页一致）
-              if (overlaySidebar)
-                Positioned.fill(
-                  child: ModalBarrier(
-                    color: Colors.transparent,
-                    dismissible: true,
-                    onDismiss: () {
-                      if (mounted) {
-                        setState(() => _showReplayList = false);
-                      }
-                    },
-                  ),
-                ),
-              if (inlineSidebar || _showReplayList)
+              // 宽屏非全屏：播放器右侧并排展示回放列表
+              if (inlineSidebar)
                 Positioned(
                   right: 0,
                   top: 0,
                   bottom: 0,
-                  width: isNarrow ? screenWidth : 280,
-                  child: _buildSidebar(
-                    context,
-                    colorScheme,
-                    showClose: overlaySidebar,
-                  ),
+                  width: 280,
+                  child: _buildSidebar(context, colorScheme),
                 ),
             ],
           ),
@@ -597,7 +579,7 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
   Widget _buildSidebar(
     BuildContext context,
     ColorScheme colorScheme, {
-    required bool showClose,
+    bool inSheet = false,
   }) {
     return Material(
       color: colorScheme.surface,
@@ -624,13 +606,6 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
                       color: colorScheme.outline,
                     ),
                   ),
-                  if (showClose)
-                    IconButton(
-                      tooltip: '关闭',
-                      onPressed: () =>
-                          setState(() => _showReplayList = false),
-                      icon: const Icon(Icons.close, size: 20),
-                    ),
                 ],
               ),
             ),
@@ -644,7 +619,11 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
                   return _SidebarItem(
                     item: item,
                     selected: index == _currentIndex,
-                    onTap: () => _play(index),
+                    onTap: () {
+                      // 面板内选择后立即收起面板再切流
+                      if (inSheet) Navigator.of(context).pop();
+                      _play(index);
+                    },
                     onIina: () => PageUtils.toLiveReplay(
                       widget.mid,
                       liveKey: item.liveKey,
