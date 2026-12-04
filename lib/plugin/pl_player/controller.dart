@@ -112,9 +112,46 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
   int durationInMilliseconds = 0;
 
+  /// 显式传入的总时长（直播回放整场时间轴）。设置后不允许被流的
+  /// 局部/未知时长（如换流瞬间的 0 或剩余片段长度）覆盖，避免进度条乱跳。
+  Duration? _lockedDuration;
+
   void updateDuration(Duration value) {
+    final milliseconds = value.inMilliseconds;
+    // 时长未知（0）时保留上一次有效值，避免滑块被渲染到最末端
+    if (milliseconds <= 0) return;
+    final locked = _lockedDuration;
+    if (locked != null && value < locked) return;
     duration.value = value.inSeconds;
-    durationInMilliseconds = value.inMilliseconds;
+    durationInMilliseconds = milliseconds;
+  }
+
+  /// 跳转后、播放器真正落位前的“乐观位置”（秒，整场时间轴）。
+  /// 这期间忽略旧流上报的 position，避免滑块先闪回原位置再跳到目标。
+  int? _optimisticPosition;
+  DateTime? _optimisticAt;
+
+  /// 落位判定容差与最长等待时间
+  static const _optimisticSeekTolerance = 2; // 秒
+  static const _optimisticSeekDeadline = Duration(seconds: 20);
+
+  /// 位置是否已经落到乐观跳转目标附近（用于结束乐观状态）
+  bool _hasLandedOnOptimistic(int posInSeconds) {
+    final target = _optimisticPosition;
+    if (target == null) return true;
+    final at = _optimisticAt;
+    if (at == null) return true;
+    final elapsed = DateTime.now().difference(at);
+    if (elapsed >= _optimisticSeekDeadline) return true;
+    // 至少等 300ms，避免把 seek 之前还在途中上报的旧位置误认为已落位
+    if (elapsed < const Duration(milliseconds: 300)) return false;
+    return (posInSeconds - target).abs() <= _optimisticSeekTolerance;
+  }
+
+  /// 放弃尚未落位的乐观位置（切换视频/回放分P时调用）
+  void clearOptimisticSeek() {
+    _optimisticPosition = null;
+    _optimisticAt = null;
   }
 
   int _playerCount = 0;
@@ -748,6 +785,9 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       _processing = true;
       this.isLive = isLive;
       this.positionOffset = positionOffset;
+      // 显式传入的时长作为本次流的权威时长；未传则跟随播放器上报
+      _lockedDuration =
+          (duration != null && duration > Duration.zero) ? duration : null;
       _videoType = videoType ?? VideoType.ugc;
       this.width = width;
       this.height = height;
@@ -774,9 +814,6 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       }
       // 加载新资源不算从暂停中恢复
       _cancelStallTimer();
-      _seekCheckTimer?.cancel();
-      _seekCheckTimer = null;
-      _seekCheckAttempts = 0;
       lastSeekTarget = null;
       _lastSeekAt = null;
       _pausedAt = null;
@@ -803,8 +840,15 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         duration ??
             positionOffset + _videoPlayerController!.state.duration,
       );
-      position.value = buffered.value =
+      final initialPosition =
           positionOffset.inSeconds + (seekTo?.inSeconds ?? 0);
+      buffered.value = initialPosition;
+      final optimistic = _optimisticPosition;
+      // 换流期间用户又选了新目标时，别用这次（旧目标的）落位覆盖乐观位置
+      if (optimistic == null ||
+          (initialPosition - optimistic).abs() <= _optimisticSeekTolerance) {
+        position.value = initialPosition;
+      }
 
       dataStatus.value = .loaded;
 
@@ -1002,95 +1046,16 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     'video-rotate': ?rotate?.toString(),
   };
 
-  /// 服务端换流开始：旧实例停在当前帧，并显示播放器自带的加载指示器
+  /// 换流开始：旧流继续播放，只显示播放器自带的加载指示器。
+  /// 这里不暂停旧实例：暂停会广播 playing=false，iOS 上还会牵动音频会话，
+  /// 换流完成后容易出现暂停→播放的抖动。
   void beginSwapLoading() {
-    _videoPlayerController?.pause();
     dataStatus.value = DataStatus.loading;
   }
 
   /// 换流失败回退本地跳转时恢复加载状态
   void endSwapLoading() {
     dataStatus.value = DataStatus.loaded;
-  }
-
-  /// 双实例换源：新实例先静音加载并播放，等首帧就绪后再整体切换纹理，
-  /// 旧实例在切换瞬间暂停、稍后释放，画面上不会出现黑帧。
-  Future<bool> preloadAndSwap({
-    required NetworkSource source,
-    Duration? duration,
-    Duration positionOffset = Duration.zero,
-    int? rotate,
-  }) async {
-    if (_playerCount == 0 || _processing) {
-      return false;
-    }
-    _processing = true;
-    _seekCheckTimer?.cancel();
-    _seekCheckTimer = null;
-    _seekCheckAttempts = 0;
-    lastSeekTarget = null;
-    _lastSeekAt = null;
-    _cancelStallTimer();
-    try {
-      final (newPlayer, newController) = await _createPlayerInstance();
-      await newPlayer.setVolume(0.0);
-      await newPlayer.setRate(playbackSpeed);
-      final extras = _buildPlayerExtras(source, rotate);
-      final video = source.videoSource;
-      await newPlayer.open(
-        Media(video, extras: extras.isEmpty ? null : extras),
-        play: true,
-      );
-      final ready = await _waitFirstFrame(newPlayer);
-      if (!ready || _playerCount == 0) {
-        await newPlayer.dispose();
-        return false;
-      }
-
-      final oldPlayer = _videoPlayerController;
-      _removeListeners();
-      _videoPlayerController = newPlayer;
-      _videoController = newController;
-      videoControllerVersion.value++;
-      this.positionOffset = positionOffset;
-      updateDuration(duration ?? positionOffset);
-      position.value = buffered.value = positionOffset.inSeconds;
-      dataStatus.value = .loaded;
-      _startListeners(newPlayer);
-      // 旧实例停止出声，等 UI 绑定新纹理后再释放
-      if (oldPlayer != null) {
-        oldPlayer.setVolume(0.0);
-        oldPlayer.pause();
-        Future.delayed(const Duration(milliseconds: 800), oldPlayer.dispose);
-      }
-      await setVolumeCapped(
-        newPlayer,
-        PlatformUtils.isMobile ? Pref.playerVolume / 100 : volume.value,
-      );
-      // 换流完成后保持控件可见，隐藏交给自动隐藏计时器
-      await play(hideControls: false);
-      return true;
-    } catch (e) {
-      if (kDebugMode) debugPrint('preloadAndSwap failed: $e');
-      return false;
-    } finally {
-      _processing = false;
-    }
-  }
-
-  /// 等新实例解析出视频参数（首帧已可渲染）
-  Future<bool> _waitFirstFrame(NativePlayer player) async {
-    final deadline = DateTime.now().add(const Duration(seconds: 10));
-    while (DateTime.now().isBefore(deadline)) {
-      final width = int.tryParse(player.getProperty('video-params/w') ?? '');
-      if (width != null && width > 0) {
-        // 给解码器一点时间把首帧送进纹理
-        await Future.delayed(const Duration(milliseconds: 150));
-        return true;
-      }
-      await Future.delayed(const Duration(milliseconds: 100));
-    }
-    return false;
   }
 
   Future<void>? refreshPlayer([Duration? position]) {
@@ -1115,11 +1080,15 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   // 开始播放
   Future<void> _initializePlayer() async {
     if (_instance == null) return;
-    // 设置倍速
+    // 设置倍速：重载/换源后一律恢复用户设置的倍速，
+    // 长按产生的临时倍速不保留，避免恢复值被写成临时速度。
     if (_videoPlayerController != null) {
+      if (!isLive && longPressStatus.value) {
+        longPressStatus.value = false;
+      }
       final speed = isLive ? 1.0 : playbackSpeed;
       if (_videoPlayerController!.state.rate != speed) {
-        await setPlaybackSpeed(speed);
+        await _applyPlaybackRate(speed);
       }
     }
     _initVideoFit();
@@ -1219,7 +1188,16 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
       /// position
       stream.position.listen((Duration position) {
+        // 换源期间 positionOffset 已切换但旧流仍在回调，叠加后会算出
+        // 超出总时长的位置（进度条闪到最末端），这里忽略打开新流期间的位置。
+        if (_processing) return;
         final posInSeconds = positionOffset.inSeconds + position.inSeconds;
+        // 跳转落位前忽略旧流上报，保持滑块/时间停在用户选择的目标位置
+        if (_optimisticPosition != null) {
+          if (!_hasLandedOnOptimistic(posInSeconds)) return;
+          _optimisticPosition = null;
+          _optimisticAt = null;
+        }
 
         if (posInSeconds != this.position.value) {
           if (position.inSeconds == 0 && playerStatus.isPlaying) {
@@ -1236,10 +1214,12 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         }
       }),
       stream.duration.listen((Duration duration) {
+        if (_processing || duration <= Duration.zero) return;
         updateDuration(positionOffset + duration);
         _updateIOSPip();
       }),
       stream.buffer.listen((Duration buffer) {
+        if (_processing) return;
         buffered.value = positionOffset.inSeconds + buffer.inSeconds;
       }),
       stream.buffering.listen((bool buffering) {
@@ -1339,6 +1319,11 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     _heartDuration = position.inSeconds;
     lastSeekTarget = position;
     _lastSeekAt = DateTime.now();
+    // 立即用目标位置驱动 UI（滑块/时间），直到播放器真正落位。
+    // 否则换流/seek 期间旧流上报的 position 会让界面闪回原位置。
+    _optimisticPosition = position.inSeconds;
+    _optimisticAt = _lastSeekAt;
+    this.position.value = position.inSeconds;
 
     final handler = onSeekRequest;
     if (handler != null && await handler(position)) {
@@ -1352,6 +1337,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   Future<void> seekToLocal(Duration position) async {
     if (_playerCount == 0) return;
 
+    _lastSeekAt = DateTime.now();
     danmakuController?.clear();
     try {
       await _videoPlayerController?.seek(position);
@@ -1359,21 +1345,76 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     } catch (e) {
       if (kDebugMode) debugPrint('seek failed: $e');
     }
-    _scheduleSeekCheck(position);
-    // 跳转后重新计算卡住检测的基准位置，避免误判
-    if (_stallMonitorUntil != null && playerStatus.isPlaying) {
+    _armSeekFallback(position);
+    // 卡住/兜底监控仅回放页（设置了 onSeekRequest）启用，
+    // 普通视频不因 seek 或缓冲误触发 reloadVideo 导致黑屏。
+    if (onSeekRequest != null && playerStatus.isPlaying) {
+      _stallMonitorUntil = DateTime.now().add(const Duration(seconds: 30));
       _startStallTimer();
     }
   }
 
-  /// 设置倍速
-  Future<void> setPlaybackSpeed(double speed) async {
-    lastPlaybackSpeed = playbackSpeed;
+  /// 本地 seek 后 2.5 秒内仍没有新帧（core-idle 或位置未前进），
+  /// 说明当前流/解复用器没能完成跳转，转服务端兜底。每次 seek 只触发一次，
+  /// 新的 seek 会取消上一次的兜底。
+  void _armSeekFallback(Duration target) {
+    _seekFallbackTimer?.cancel();
+    _seekFallbackTimer = null;
+    final seq = ++_seekFallbackSeq;
+    // 仅回放页需要“本地 seek 失败转服务端取流”，普通视频直接交给播放器
+    if (onSeekRequest == null ||
+        onReload == null ||
+        !playerStatus.isPlaying) {
+      return;
+    }
+    _seekFallbackTimer = Timer(const Duration(milliseconds: 2500), () async {
+      _seekFallbackTimer = null;
+      if (seq != _seekFallbackSeq ||
+          _playerCount == 0 ||
+          _isStallReloading ||
+          !playerStatus.isPlaying) {
+        return;
+      }
+      final player = _videoPlayerController;
+      if (player == null) return;
+      final idle = player.getProperty('core-idle') == 'yes';
+      // 以“是否落到目标附近”判断成败：只看向前推进会把回拖失败误判为成功
+      // （失败时位置仍停在目标之后），导致进度条被弹回原位置。
+      final delta = player.state.position - target;
+      final landed =
+          delta >= -const Duration(seconds: 3) &&
+          delta <= const Duration(seconds: 5);
+      if (landed && !idle) return;
+      // 本次兜底已消费，避免卡住检测再次触发
+      _seekFallbackSeq++;
+      _cancelStallTimer();
+      if (kDebugMode) {
+        debugPrint('local seek missed (idle=$idle), falling back to server seek');
+      }
+      try {
+        final future = _reloadPlayer(target);
+        if (future != null) await future;
+      } catch (e) {
+        if (kDebugMode) debugPrint('seek fallback reload failed: $e');
+      }
+    });
+  }
 
+  /// 设置用户选择的倍速（作为后续重载/换源恢复的目标）
+  Future<void> setPlaybackSpeed(double speed) async {
+    if (!isLive) _playbackSpeed.value = speed;
+    if (!longPressStatus.value) {
+      lastPlaybackSpeed = speed;
+    }
+    await _applyPlaybackRate(speed);
+  }
+
+  /// 仅应用播放器速率，不改动用户设置的倍速。
+  /// 长按临时倍速、重载恢复都走这里，避免污染 [lastPlaybackSpeed]。
+  Future<void> _applyPlaybackRate(double speed) async {
     if (speed == _videoPlayerController?.state.rate) return;
 
     await _videoPlayerController?.setRate(speed);
-    if (!isLive) _playbackSpeed.value = speed;
     _updatePlaybackState();
     if (danmakuController != null) {
       try {
@@ -1406,19 +1447,20 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     return lastSeekTarget;
   }
 
-  Timer? _seekCheckTimer;
-  int _seekCheckAttempts = 0;
-  bool _seekCheckStale = false;
-
   Timer? _stallTimer;
   int _stallPosition = 0;
+  double _stallCacheTime = -1;
   bool _isStallReloading = false;
   DateTime? _pausedAt;
   DateTime? _stallMonitorUntil;
 
+  Timer? _seekFallbackTimer;
+  int _seekFallbackSeq = 0;
+
   void _startStallTimer() {
     _stallTimer?.cancel();
     _stallPosition = positionInMilliseconds;
+    _stallCacheTime = _demuxerCacheSeconds();
     _stallTimer = Timer(const Duration(seconds: 8), _checkStall);
   }
 
@@ -1428,68 +1470,10 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     _stallMonitorUntil = null;
   }
 
-  /// 跳转后确认是否真正落到目标位置。
-  /// 长时间暂停后连接失效时，mpv 的 seek 可能直接走到流末尾（EOF），
-  /// 此时按跳转目标重新拉流，避免进度条被卡在结尾。
-  void _scheduleSeekCheck(Duration target) {
-    _seekCheckTimer?.cancel();
-    _seekCheckAttempts = 0;
-    // 记录发起跳转时连接是否已经因长时间暂停而失效
-    final pausedAt = _pausedAt;
-    _seekCheckStale =
-        pausedAt != null &&
-        DateTime.now().difference(pausedAt) >= const Duration(seconds: 10);
-    _seekCheckTimer = Timer(
-      const Duration(seconds: 3),
-      () => _checkSeekLanded(target),
-    );
-  }
-
-  void _checkSeekLanded(Duration target) async {
-    _seekCheckTimer = null;
-    final ctr = _videoPlayerController;
-    if (_playerCount == 0 || ctr == null || _isStallReloading) return;
-    final state = ctr.state;
-    final dur = state.duration;
-    if (dur <= Duration.zero) return;
-
-    // 目标本身就在结尾时，跳转到结尾是正常行为
-    if (dur - target <= const Duration(seconds: 2)) return;
-    if ((state.position - target).abs() <= const Duration(seconds: 3)) {
-      // 已落到目标位置
-      return;
-    }
-
-    _seekCheckAttempts++;
-    final posNearEnd = dur - state.position <= const Duration(seconds: 2);
-    // 位置停在流末尾，或长暂停后连接失效导致跳转始终不生效
-    final failed =
-        state.completed ||
-        (posNearEnd && !isBuffering.value) ||
-        (_seekCheckStale && _seekCheckAttempts >= 2);
-    if (failed) {
-      _isStallReloading = true;
-      final wasPlaying = playerStatus.isPlaying;
-      try {
-        if (kDebugMode) {
-          debugPrint('seek to $target landed at ${state.position}, reloading');
-        }
-        final future = _reloadPlayer(target);
-        if (future != null) await future;
-        if (!wasPlaying) await pause(notify: false);
-      } catch (e) {
-        if (kDebugMode) debugPrint('reload after seek failed: $e');
-      } finally {
-        _isStallReloading = false;
-      }
-      return;
-    }
-
-    // 位置尚未更新（可能仍在重连），稍后再确认一次
-    _seekCheckTimer = Timer(
-      const Duration(seconds: 5),
-      () => _checkSeekLanded(target),
-    );
+  double _demuxerCacheSeconds() {
+    final raw = _videoPlayerController?.getProperty('demuxer-cache-time');
+    final seconds = double.tryParse(raw ?? '');
+    return seconds ?? -1;
   }
 
   /// 恢复播放时应使用的位置：若当前位置异常停在结尾而跳转目标不在结尾，
@@ -1512,18 +1496,34 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     return fallback;
   }
 
-  /// 长时间暂停后 CDN 连接被断开时，mpv 可能停留在 playing 状态但不再推进，
-  /// 且不会触发可被处理的 error，这里做兜底检测并重新拉流
+  /// 播放异常时的兜底检测：只有位置长时间不前进、缓冲也没有增长时才重载。
+  /// 跳转进行中（12 秒窗口内）不触发，避免与 seek 竞态。
   Future<void> _checkStall() async {
     _stallTimer = null;
+    // 卡住自动重载仅用于回放页
+    if (onSeekRequest == null) {
+      _stallMonitorUntil = null;
+      return;
+    }
     if (_playerCount == 0 ||
         !playerStatus.isPlaying ||
         (_videoPlayerController?.state.completed ?? false)) {
       _stallMonitorUntil = null;
       return;
     }
-    if (positionInMilliseconds - _stallPosition >= 500) {
-      // 仍在正常推进，监控窗口内继续检测
+    final seekAt = _lastSeekAt;
+    final seekBusy =
+        seekAt != null &&
+        DateTime.now().difference(seekAt) < const Duration(seconds: 12);
+    final cacheTime = _demuxerCacheSeconds();
+    final cacheGrew =
+        cacheTime > 0 && _stallCacheTime > 0 && cacheTime > _stallCacheTime + 0.5;
+    if (positionInMilliseconds - _stallPosition >= 500 ||
+        seekBusy ||
+        cacheGrew) {
+      // 仍在推进 / seek 未结束 / 缓冲仍在增长，继续监控
+      _stallPosition = positionInMilliseconds;
+      _stallCacheTime = cacheTime;
       if (_stallMonitorUntil != null &&
           DateTime.now().isBefore(_stallMonitorUntil!)) {
         _startStallTimer();
@@ -1567,9 +1567,11 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
     playerStatus = .playing;
     // 长时间暂停后恢复时检测是否卡住，避免影响正常加载
+    // （仅回放页启用，普通视频不自动重载）
     final pausedAt = _pausedAt;
     _pausedAt = null;
-    if (pausedAt != null &&
+    if (onSeekRequest != null &&
+        pausedAt != null &&
         DateTime.now().difference(pausedAt) >= const Duration(seconds: 10)) {
       _stallMonitorUntil = DateTime.now().add(const Duration(minutes: 3));
       _startStallTimer();
@@ -1698,16 +1700,17 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     }
     if (val) {
       if (playerStatus.isPlaying) {
+        // 记录用户设定的倍速作为恢复目标，长按只改临时速率
+        lastPlaybackSpeed = playbackSpeed;
         longPressStatus.value = val;
         HapticFeedback.lightImpact();
-        await setPlaybackSpeed(
+        await _applyPlaybackRate(
           enableAutoLongPressSpeed ? playbackSpeed * 2 : longPressSpeed,
         );
       }
     } else {
-      // if (kDebugMode) debugPrint('$playbackSpeed');
       longPressStatus.value = val;
-      await setPlaybackSpeed(lastPlaybackSpeed);
+      await _applyPlaybackRate(lastPlaybackSpeed);
     }
   }
 
@@ -2023,8 +2026,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     }
     _timer?.cancel();
     _cancelStallTimer();
-    _seekCheckTimer?.cancel();
-    _seekCheckTimer = null;
+    _seekFallbackTimer?.cancel();
+    _seekFallbackTimer = null;
     onReload = null;
     onSeekRequest = null;
     // _position.close();

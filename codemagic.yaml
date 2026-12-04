@@ -49,6 +49,10 @@ workflows:
           echo "FLUTTER_ROOT=$FLUTTER_ROOT"
           pwsh -NoProfile -File lib/scripts/patch.ps1 macOS
 
+      - name: Patch media_kit_video (hold last frame)
+        script: |
+          bash scripts/patch_media_kit_video.sh
+
       - name: Verify Xcode 26.6
         script: |
           xcodebuild -version
@@ -121,6 +125,10 @@ workflows:
           export GITHUB_WORKSPACE="$CM_BUILD_DIR"
           export FLUTTER_ROOT="${FLUTTER_ROOT:-$(dirname "$(dirname "$(command -v flutter)")")}"
           pwsh -NoProfile -File lib/scripts/patch.ps1 iOS
+
+      - name: Patch media_kit_video (hold last frame)
+        script: |
+          bash scripts/patch_media_kit_video.sh
 
       - name: Verify Xcode 26.6
         script: |

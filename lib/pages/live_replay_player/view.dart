@@ -131,6 +131,8 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
     final requestId = ++_requestId;
     _serverSeeking = false;
     _pendingSeek = null;
+    // 切换分P/回放片段：放弃上一段尚未落位的乐观位置
+    _player.clearOptimisticSeek();
     setState(() {
       _currentIndex = index;
       _loading = true;
@@ -237,35 +239,41 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
     return null;
   }
 
-  /// 拖动进度条后的跳转：已缓存的小范围仍走本地 seek，
-  /// 其余用服务端重新取流，避免 mpv 在长 HLS 上跳到无法解码的分片。
+  /// 拖动进度条后的跳转：目标在当前 demuxer 缓存区间内直接用 mpv 原生 seek，
+  /// 区间外（含超出当前 m3u8 覆盖范围）重新取流。
   Future<bool> _handleSeekRequest(Duration position) async {
     if (!_initialized || _timelineStreams.isEmpty) {
       return false;
     }
     final absolute = _clampPosition(position);
-    // 早于当前流起点时不在已加载区间内，必须重新取流
-    final inside = absolute >= _positionOffset;
-    final nativeTarget = _nativeOf(absolute);
-    final nativePos =
-        _player.videoPlayerController?.state.position ?? Duration.zero;
-    final cacheEnd = _cacheEnd();
-    final inCache = inside &&
-        cacheEnd != null &&
-        nativeTarget <= cacheEnd + const Duration(seconds: 2) &&
-        nativeTarget >= nativePos - const Duration(seconds: 10);
+    // 相对当前流的原生位置，回拖到当前流起点之前时会是负数，
+    // 必须按越界处理（重新取流），不能 clamp 成 0 后又按本地 seek。
+    final rawNative = absolute - _positionOffset;
+    final playerState = _player.videoPlayerController?.state;
+    final currentNative = playerState?.position ?? Duration.zero;
+    final cacheSeconds = double.tryParse(
+      _player.videoPlayerController?.getProperty('demuxer-cache-time') ?? '',
+    );
+    final cachedAhead = cacheSeconds != null && cacheSeconds >= 0
+        ? Duration(milliseconds: (cacheSeconds * 1000).round())
+        : const Duration(seconds: 10);
+    // 向后回拖留一点余量（demuxer 的 back buffer 通常只保留最近若干秒）
+    const backWindow = Duration(seconds: 10);
+    final outside = rawNative < Duration.zero ||
+        rawNative < currentNative - backWindow ||
+        rawNative > currentNative + cachedAhead;
     if (_serverSeeking) {
       // 正在重新取流，记下最新目标，加载完成后继续跳转
       _pendingSeek = absolute;
       return true;
     }
-    if (inCache) {
-      await _player.seekToLocal(nativeTarget);
-      // 拖动后保持控件可见，避免进度条/按钮立即隐藏
-      unawaited(_player.play(hideControls: false));
+    if (outside) {
+      await _serverSeek(absolute);
       return true;
     }
-    await _serverSeek(absolute);
+    await _player.seekToLocal(rawNative);
+    // 拖动后保持控件可见，避免进度条/按钮立即隐藏
+    unawaited(_player.play(hideControls: false));
     return true;
   }
 
@@ -282,18 +290,6 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
   Duration _nativeOf(Duration absolute) {
     final native = absolute - _positionOffset;
     return native < Duration.zero ? Duration.zero : native;
-  }
-
-  /// mpv 解复用器已缓存到的原生时间位置，用于判断能否本地跳转
-  Duration? _cacheEnd() {
-    final raw = _player.videoPlayerController?.getProperty(
-      'demuxer-cache-time',
-    );
-    final seconds = double.tryParse(raw ?? '');
-    if (seconds == null || seconds <= 0) {
-      return null;
-    }
-    return Duration(milliseconds: (seconds * 1000).round());
   }
 
   /// 整场时间轴位置 -> 该位置的直播时间戳
@@ -334,7 +330,7 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
     return Duration(seconds: acc);
   }
 
-  /// 服务端 seek：从目标时间重新取流，新流从头播放，UI 位置按偏移映射
+  /// 服务端 seek（兜底）：从目标时间重新取流，新流从头播放，UI 位置按偏移映射
   Future<void> _serverSeek(Duration position) async {
     final item = _currentItem;
     final liveKey = item.liveKey;
@@ -347,7 +343,7 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
     final requestId = _requestId;
     _serverSeeking = true;
     var loaded = false;
-    // 旧实例停在当前帧，并显示播放器自带加载指示器
+    // 换流开始：旧流继续播放，只显示加载指示器
     _player.beginSwapLoading();
     try {
       final res = await LiveHttp.getLiveReplayStream(
@@ -365,41 +361,36 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
           final offset = _offsetOfSessionTime(
             streams.first.startTime ?? sessionTime,
           );
+          // 服务端返回的流可能比请求的目标更早开始，需在新流内补一次
+          // 相对跳转，否则播放会落在片段起点而不是用户拖到的位置。
+          var targetNative = position - offset;
+          if (targetNative < Duration.zero) {
+            targetNative = Duration.zero;
+          }
           final source = NetworkSource(
             videoSource: _buildSource(streams),
             audioSource: null,
           );
-          // 双实例换源：旧实例继续显示，新实例首帧就绪后再切换
-          final swapped = await _player.preloadAndSwap(
-            source: source,
+          // 兜底换源：重新取流后整体加载（失败时下面回退到本地跳转）
+          await _player.setDataSource(
+            source,
+            autoplay: false,
+            seekTo: targetNative > const Duration(seconds: 1)
+                ? targetNative
+                : null,
             duration: _timelineTotal > Duration.zero ? _timelineTotal : null,
             positionOffset: offset,
+            isVertical: false,
+            autoFullScreenFlag: false,
           );
           if (!mounted || requestId != _requestId) {
             return;
           }
-          if (swapped) {
-            _positionOffset = offset;
-            loaded = true;
-            setState(() => _initialized = true);
-          } else {
-            // 预加载失败时退回单实例换源
-            await _player.setDataSource(
-              source,
-              autoplay: false,
-              duration: _timelineTotal > Duration.zero ? _timelineTotal : null,
-              positionOffset: offset,
-              isVertical: false,
-              autoFullScreenFlag: false,
-            );
-            if (!mounted || requestId != _requestId) {
-              return;
-            }
-            _positionOffset = offset;
-            loaded = true;
-            setState(() => _initialized = true);
-            await _player.play(hideControls: false);
-          }
+          _positionOffset = offset;
+          loaded = true;
+          setState(() => _initialized = true);
+          // 换流完成后保持控件可见，隐藏交给自动隐藏计时器
+          await _player.play(hideControls: false);
         }
       }
     } catch (_) {
