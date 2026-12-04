@@ -220,6 +220,7 @@ dependency_overrides:
       url: https://github.com/My-Responsitories/media-kit.git
       path: media_kit_native_event_loop
       ref: native
+  # 本地调试时可临时改为 path 依赖（.deps/media-kit-video/media_kit_video）
   media_kit_video:
     git:
       url: https://github.com/bggRGjQaUbCoE/media-kit.git

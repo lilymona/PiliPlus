@@ -36,9 +36,9 @@ class HistoryItem extends StatelessWidget {
     final business = item.history.business;
     final enableMultiSelect = ctr.enableMultiSelect.value;
     final authorMid = item.authorMid;
-    if (business == 'live' &&
-        item.liveStatus != 1 &&
-        authorMid != null) {
+    // 直播中的卡片也要预取「是否有回放」，否则菜单打开时缓存为空，
+    // 「查看回放」入口不会出现。
+    if (business == 'live' && authorMid != null) {
       LiveHttp.fetchLiveReplayAvailability(authorMid);
     }
 
