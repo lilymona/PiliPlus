@@ -25,6 +25,7 @@ import 'package:PiliPlus/plugin/pl_player/view/view.dart';
 import 'package:PiliPlus/utils/date_utils.dart';
 import 'package:PiliPlus/utils/duration_utils.dart';
 import 'package:PiliPlus/utils/page_utils.dart';
+import 'package:PiliPlus/utils/storage.dart';
 import 'package:flutter_smart_dialog/flutter_smart_dialog.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import 'package:get/get.dart';
@@ -66,6 +67,20 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
   // 当前播放流在整场时间轴上的起点
   Duration _positionOffset = Duration.zero;
 
+  // 续播：当前回放的进度存储 key 与写入定时器
+  String? _progressKey;
+  Timer? _progressSaveTimer;
+
+  // 卡住自动恢复：轮询播放进度与 demuxer 缓存，长时间无增长则重新取流
+  Timer? _stallWatchTimer;
+  Duration _lastWatchPosition = Duration.zero;
+  double _lastCacheTime = -1;
+  DateTime _lastProgressAt = DateTime.now();
+  DateTime? _lastRecoveryAt;
+  DateTime _recoveryWindowStart = DateTime.now();
+  int _recoveryCount = 0;
+  bool _stalled = false;
+
   final _headerKey = GlobalKey<TimeBatteryMixin>();
 
   LiveReplayItem get _currentItem => widget.items[_currentIndex];
@@ -103,6 +118,13 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
     _player.onSeekRequest = _handleSeekRequest;
     _introController = _ReplayIntroController();
 
+    // 回放流播放一段时间后可能因分片/签名窗口失效而卡死，
+    // 这里持续观察进度与缓存，卡住时自动重新取流续播。
+    _stallWatchTimer = Timer.periodic(
+      const Duration(seconds: 2),
+      (_) => _watchStall(),
+    );
+
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _play(widget.initialIndex);
     });
@@ -111,6 +133,9 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
   @override
   void dispose() {
     _requestId++;
+    _progressSaveTimer?.cancel();
+    _stallWatchTimer?.cancel();
+    _saveProgress();
     _player.dispose();
     Get.delete<VideoDetailController>(tag: _heroTag);
     super.dispose();
@@ -129,8 +154,12 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
       return;
     }
     final requestId = ++_requestId;
+    // 重新加载前先落一次当前进度，Cmd+R 也能接着上次位置继续
+    _saveProgress();
     _serverSeeking = false;
     _pendingSeek = null;
+    _progressSaveTimer?.cancel();
+    _progressKey = null;
     // 切换分P/回放片段：放弃上一段尚未落位的乐观位置
     _player.clearOptimisticSeek();
     setState(() {
@@ -153,25 +182,66 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
         _timelineStreams = streams;
         _timelineTotal = total;
         _positionOffset = Duration.zero;
+
+        // 续播：读取该场回放上次保存的位置，从附近的分片重新取流
+        final resumeAt = _readSavedPosition(item, total);
+        var sourceStreams = streams;
+        var offset = Duration.zero;
+        var seekTo = Duration.zero;
+        if (resumeAt != null) {
+          final sessionTime = _sessionTimeOf(resumeAt);
+          if (sessionTime != null && sessionTime > startTime) {
+            final resumeRes = await LiveHttp.getLiveReplayStream(
+              liveUid: widget.mid,
+              liveKey: liveKey,
+              startTime: sessionTime,
+              endTime: endTime,
+            );
+            if (!mounted || requestId != _requestId) {
+              return;
+            }
+            if (resumeRes case Success(:final response)) {
+              final resumed = _streamsOf(response.list);
+              if (resumed.isNotEmpty) {
+                sourceStreams = resumed;
+                offset = _offsetOfSessionTime(
+                  resumed.first.startTime ?? sessionTime,
+                );
+                var native = resumeAt - offset;
+                if (native < Duration.zero) {
+                  native = Duration.zero;
+                }
+                seekTo = native;
+              }
+            }
+          }
+        }
+
         try {
           await _player.setDataSource(
             NetworkSource(
-              videoSource: _buildSource(streams),
+              videoSource: _buildSource(sourceStreams),
               audioSource: null,
             ),
             autoplay: false,
+            seekTo: seekTo > const Duration(seconds: 1) ? seekTo : null,
             duration: total > Duration.zero ? total : null,
+            positionOffset: offset,
             isVertical: false,
             autoFullScreenFlag: false,
           );
           if (!mounted || requestId != _requestId) {
             return;
           }
+          _positionOffset = offset;
+          _progressKey = _progressKeyFor(item);
           setState(() {
             _initialized = true;
             _loading = false;
           });
+          _resetStallBaseline();
           await _player.play();
+          _startProgressSaver();
           return;
         } catch (_) {}
       }
@@ -246,6 +316,11 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
       return false;
     }
     final absolute = _clampPosition(position);
+    // 用户主动拖到开头，清除续播记录
+    final key = _progressKey;
+    if (key != null && absolute <= const Duration(seconds: 5)) {
+      unawaited(GStorage.localCache.delete(key));
+    }
     // 相对当前流的原生位置，回拖到当前流起点之前时会是负数，
     // 必须按越界处理（重新取流），不能 clamp 成 0 后又按本地 seek。
     final rawNative = absolute - _positionOffset;
@@ -259,7 +334,14 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
         : const Duration(seconds: 10);
     // 向后回拖留一点余量（demuxer 的 back buffer 通常只保留最近若干秒）
     const backWindow = Duration(seconds: 10);
-    final outside = rawNative < Duration.zero ||
+    // 已经卡住（或正在播放但核心空闲）时，任何拖动都直接走重新取流，
+    // 与自动恢复保持同一条路径，避免在失效缓存里本地 seek 无效。
+    final coreIdle =
+        _player.videoPlayerController?.getProperty('core-idle') == 'yes';
+    final idleWhilePlaying = (playerState?.playing ?? false) && coreIdle;
+    final outside = _stalled ||
+        idleWhilePlaying ||
+        rawNative < Duration.zero ||
         rawNative < currentNative - backWindow ||
         rawNative > currentNative + cachedAhead;
     if (_serverSeeking) {
@@ -391,6 +473,7 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
           setState(() => _initialized = true);
           // 换流完成后保持控件可见，隐藏交给自动隐藏计时器
           await _player.play(hideControls: false);
+          _resetStallBaseline();
         }
       }
     } catch (_) {
@@ -425,6 +508,145 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
         Duration.zero;
     final absolute = _clampPosition(_positionOffset + native);
     await _serverSeek(absolute);
+  }
+
+  String _progressKeyFor(LiveReplayItem item) {
+    final id = item.liveKey ??
+        item.replayId?.toString() ??
+        item.startTime?.toString() ??
+        item.title ??
+        'unknown';
+    return 'liveReplayProgress:${widget.mid}:$id';
+  }
+
+  Duration? _readSavedPosition(LiveReplayItem item, Duration total) {
+    final value = GStorage.localCache.get(_progressKeyFor(item));
+    if (value is! int || value <= 5) {
+      return null;
+    }
+    final pos = Duration(seconds: value);
+    if (total > Duration.zero &&
+        pos >= total - const Duration(seconds: 5)) {
+      // 上次已经播完，清除记录从头开始
+      unawaited(GStorage.localCache.delete(_progressKeyFor(item)));
+      return null;
+    }
+    return pos;
+  }
+
+  void _startProgressSaver() {
+    _progressSaveTimer?.cancel();
+    _progressSaveTimer = Timer.periodic(
+      const Duration(seconds: 5),
+      (_) => _saveProgress(),
+    );
+  }
+
+  void _saveProgress() {
+    if (!_initialized ||
+        _loading ||
+        _serverSeeking ||
+        _timelineTotal <= Duration.zero) {
+      return;
+    }
+    final key = _progressKey;
+    if (key == null) {
+      return;
+    }
+    final native =
+        _player.videoPlayerController?.state.position ?? Duration.zero;
+    final absolute = _positionOffset + native;
+    if (absolute <= const Duration(seconds: 5)) {
+      return;
+    }
+    if (absolute >= _timelineTotal - const Duration(seconds: 3)) {
+      // 播到结尾，清除续播记录
+      unawaited(GStorage.localCache.delete(key));
+      return;
+    }
+    unawaited(GStorage.localCache.put(key, absolute.inSeconds));
+  }
+
+  void _resetStallBaseline() {
+    final state = _player.videoPlayerController?.state;
+    _lastWatchPosition = state?.position ?? Duration.zero;
+    _lastCacheTime = double.tryParse(
+          _player.videoPlayerController?.getProperty('demuxer-cache-time') ??
+              '',
+        ) ??
+        -1;
+    _lastProgressAt = DateTime.now();
+    _stalled = false;
+  }
+
+  /// 每 2 秒检查一次：位置长时间不动且 demuxer 缓存不增长即判定卡住。
+  void _watchStall() {
+    if (!mounted || !_initialized || _loading || _serverSeeking) {
+      return;
+    }
+    final state = _player.videoPlayerController?.state;
+    if (state == null || !state.playing) {
+      _resetStallBaseline();
+      return;
+    }
+    final native = state.position;
+    final cache = double.tryParse(
+          _player.videoPlayerController?.getProperty('demuxer-cache-time') ??
+              '',
+        ) ??
+        -1;
+    final now = DateTime.now();
+    final progressed =
+        native > _lastWatchPosition + const Duration(milliseconds: 500) ||
+            (_lastCacheTime >= 0 &&
+                cache >= 0 &&
+                cache > _lastCacheTime + 0.5);
+    if (progressed) {
+      _lastWatchPosition = native;
+      _lastCacheTime = cache;
+      _lastProgressAt = now;
+      _stalled = false;
+      return;
+    }
+    if (_lastCacheTime < 0 && cache >= 0) {
+      _lastCacheTime = cache;
+    }
+    if (now.difference(_lastProgressAt) < const Duration(seconds: 8)) {
+      return;
+    }
+    _maybeRecover(native);
+  }
+
+  void _maybeRecover(Duration native) {
+    final now = DateTime.now();
+    // 两次恢复至少间隔 15 秒，2 分钟内最多 3 次，避免循环重载
+    final last = _lastRecoveryAt;
+    if (last != null && now.difference(last) < const Duration(seconds: 15)) {
+      return;
+    }
+    if (now.difference(_recoveryWindowStart) > const Duration(minutes: 2)) {
+      _recoveryWindowStart = now;
+      _recoveryCount = 0;
+    }
+    if (_recoveryCount >= 3) {
+      return;
+    }
+    _recoveryCount++;
+    _lastRecoveryAt = now;
+    _lastProgressAt = now;
+    _lastWatchPosition = native;
+    final absolute = _clampPosition(_positionOffset + native);
+    if (_timelineTotal > Duration.zero &&
+        absolute >= _timelineTotal - const Duration(seconds: 3)) {
+      // 已播到结尾，视为播完并清除续播记录
+      final key = _progressKey;
+      if (key != null) {
+        unawaited(GStorage.localCache.delete(key));
+      }
+      return;
+    }
+    _stalled = true;
+    unawaited(_serverSeek(absolute));
   }
 
   @override
