@@ -112,8 +112,9 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
   int durationInMilliseconds = 0;
 
-  /// 显式传入的总时长（直播回放整场时间轴）。设置后不允许被流的
-  /// 局部/未知时长（如换流瞬间的 0 或剩余片段长度）覆盖，避免进度条乱跳。
+  /// 显式传入的总时长（直播回放整场时间轴）。仅在 [lockDuration] 为 true 时
+  /// 生效：此后不允许被流的局部/未知时长（如换流瞬间的 0 或剩余片段长度）
+  /// 覆盖，避免进度条乱跳。普通视频仍以播放器上报的时长为准。
   Duration? _lockedDuration;
 
   void updateDuration(Duration value) {
@@ -764,6 +765,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     int? width,
     int? height,
     Duration? duration,
+    // 把 duration 当作本次流的权威时长并锁定（直播回放整场时间轴用）
+    bool lockDuration = false,
     // 当前流在整场时间轴上的起点（直播回放服务端 seek）
     Duration positionOffset = Duration.zero,
     // 方向
@@ -785,9 +788,11 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       _processing = true;
       this.isLive = isLive;
       this.positionOffset = positionOffset;
-      // 显式传入的时长作为本次流的权威时长；未传则跟随播放器上报
+      // 只有显式要求时才把传入时长锁为权威值；未传则跟随播放器上报
       _lockedDuration =
-          (duration != null && duration > Duration.zero) ? duration : null;
+          lockDuration && duration != null && duration > Duration.zero
+          ? duration
+          : null;
       _videoType = videoType ?? VideoType.ugc;
       this.width = width;
       this.height = height;
@@ -1377,7 +1382,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       }
       final player = _videoPlayerController;
       if (player == null) return;
-      final idle = player.getProperty('core-idle') == 'yes';
+      final idle = isDecoderIdle;
       // 以“是否落到目标附近”判断成败：只看向前推进会把回拖失败误判为成功
       // （失败时位置仍停在目标之后），导致进度条被弹回原位置。
       final delta = player.state.position - target;
@@ -1460,7 +1465,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   void _startStallTimer() {
     _stallTimer?.cancel();
     _stallPosition = positionInMilliseconds;
-    _stallCacheTime = _demuxerCacheSeconds();
+    _stallCacheTime = bufferedAheadSeconds;
     _stallTimer = Timer(const Duration(seconds: 8), _checkStall);
   }
 
@@ -1470,10 +1475,28 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     _stallMonitorUntil = null;
   }
 
-  double _demuxerCacheSeconds() {
-    final raw = _videoPlayerController?.getProperty('demuxer-cache-time');
-    final seconds = double.tryParse(raw ?? '');
-    return seconds ?? -1;
+  /// 当前流已缓存、但尚未播放的秒数；负数表示暂不可用。
+  ///
+  /// media_kit 的 `state.buffer` 来自 mpv 的 `demuxer-cache-time`，那是缓存
+  /// 末端在流时间轴上的**绝对**位置，不是「还能往前播多少秒」，必须减去当前
+  /// 位置；mpv 里表示缓存长度的属性是 `demuxer-cache-duration`。
+  double get bufferedAheadSeconds {
+    final player = _videoPlayerController;
+    if (player == null) return -1;
+    final buffered = player.state.buffer;
+    // 属性未上报（刚加载或该封装 Demuxer 不提供）时 buffer 停在 0，
+    // 这时无法判断领先量，交给调用方按未知处理
+    if (buffered <= Duration.zero) return -1;
+    final ahead = buffered - player.state.position;
+    final seconds = ahead.inMilliseconds / 1000;
+    return seconds < 0 ? 0 : seconds;
+  }
+
+  /// 解码器是否空闲（当前没有可出的新帧）
+  bool get isDecoderIdle {
+    final player = _videoPlayerController;
+    if (player == null) return false;
+    return player.getProperty('core-idle') == 'yes';
   }
 
   /// 恢复播放时应使用的位置：若当前位置异常停在结尾而跳转目标不在结尾，
@@ -1515,7 +1538,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     final seekBusy =
         seekAt != null &&
         DateTime.now().difference(seekAt) < const Duration(seconds: 12);
-    final cacheTime = _demuxerCacheSeconds();
+    final cacheTime = bufferedAheadSeconds;
     final cacheGrew =
         cacheTime > 0 && _stallCacheTime > 0 && cacheTime > _stallCacheTime + 0.5;
     if (positionInMilliseconds - _stallPosition >= 500 ||

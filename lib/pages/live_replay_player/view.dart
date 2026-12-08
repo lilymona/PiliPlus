@@ -226,6 +226,7 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
             autoplay: false,
             seekTo: seekTo > const Duration(seconds: 1) ? seekTo : null,
             duration: total > Duration.zero ? total : null,
+            lockDuration: true,
             positionOffset: offset,
             isVertical: false,
             autoFullScreenFlag: false,
@@ -326,18 +327,17 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
     final rawNative = absolute - _positionOffset;
     final playerState = _player.videoPlayerController?.state;
     final currentNative = playerState?.position ?? Duration.zero;
-    final cacheSeconds = double.tryParse(
-      _player.videoPlayerController?.getProperty('demuxer-cache-time') ?? '',
-    );
-    final cachedAhead = cacheSeconds != null && cacheSeconds >= 0
+    // 已缓存但还没播放的秒数（media_kit 的 buffer 是缓存末端的绝对位置，
+    // 不能直接当「领先量」用，换算放在播放器控制器里）
+    final cacheSeconds = _player.bufferedAheadSeconds;
+    final cachedAhead = cacheSeconds >= 0
         ? Duration(milliseconds: (cacheSeconds * 1000).round())
         : const Duration(seconds: 10);
     // 向后回拖留一点余量（demuxer 的 back buffer 通常只保留最近若干秒）
     const backWindow = Duration(seconds: 10);
     // 已经卡住（或正在播放但核心空闲）时，任何拖动都直接走重新取流，
     // 与自动恢复保持同一条路径，避免在失效缓存里本地 seek 无效。
-    final coreIdle =
-        _player.videoPlayerController?.getProperty('core-idle') == 'yes';
+    final coreIdle = _player.isDecoderIdle;
     final idleWhilePlaying = (playerState?.playing ?? false) && coreIdle;
     final outside = _stalled ||
         idleWhilePlaying ||
@@ -461,6 +461,7 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
                 ? targetNative
                 : null,
             duration: _timelineTotal > Duration.zero ? _timelineTotal : null,
+            lockDuration: true,
             positionOffset: offset,
             isVertical: false,
             autoFullScreenFlag: false,
@@ -570,11 +571,7 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
   void _resetStallBaseline() {
     final state = _player.videoPlayerController?.state;
     _lastWatchPosition = state?.position ?? Duration.zero;
-    _lastCacheTime = double.tryParse(
-          _player.videoPlayerController?.getProperty('demuxer-cache-time') ??
-              '',
-        ) ??
-        -1;
+    _lastCacheTime = _player.bufferedAheadSeconds;
     _lastProgressAt = DateTime.now();
     _stalled = false;
   }
@@ -590,11 +587,7 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
       return;
     }
     final native = state.position;
-    final cache = double.tryParse(
-          _player.videoPlayerController?.getProperty('demuxer-cache-time') ??
-              '',
-        ) ??
-        -1;
+    final cache = _player.bufferedAheadSeconds;
     final now = DateTime.now();
     final progressed =
         native > _lastWatchPosition + const Duration(milliseconds: 500) ||
