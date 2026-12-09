@@ -1351,9 +1351,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       if (kDebugMode) debugPrint('seek failed: $e');
     }
     _armSeekFallback(position);
-    // 卡住/兜底监控仅回放页（设置了 onSeekRequest）启用，
-    // 普通视频不因 seek 或缓冲误触发 reloadVideo 导致黑屏。
-    if (onSeekRequest != null && playerStatus.isPlaying) {
+    if (autoRecoverEnabled && playerStatus.isPlaying) {
       _stallMonitorUntil = DateTime.now().add(const Duration(seconds: 30));
       _startStallTimer();
     }
@@ -1366,10 +1364,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     _seekFallbackTimer?.cancel();
     _seekFallbackTimer = null;
     final seq = ++_seekFallbackSeq;
-    // 仅回放页需要“本地 seek 失败转服务端取流”，普通视频直接交给播放器
-    if (onSeekRequest == null ||
-        onReload == null ||
-        !playerStatus.isPlaying) {
+    if (!autoRecoverEnabled || onReload == null || !playerStatus.isPlaying) {
       return;
     }
     _seekFallbackTimer = Timer(const Duration(milliseconds: 2500), () async {
@@ -1462,6 +1457,13 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   Timer? _seekFallbackTimer;
   int _seekFallbackSeq = 0;
 
+  /// 是否启用自动恢复：本地 seek 失败或播放卡住时重新向服务端取流。
+  ///
+  /// 只有设置了 [onSeekRequest] 的页面（直播回放）才需要——回放流的分片在
+  /// 本地解复用器上跳转成功率低，失败后必须换流；普通视频保持原行为，
+  /// 避免误触发 reloadVideo 造成黑屏重载。
+  bool get autoRecoverEnabled => onSeekRequest != null;
+
   void _startStallTimer() {
     _stallTimer?.cancel();
     _stallPosition = positionInMilliseconds;
@@ -1523,8 +1525,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   /// 跳转进行中（12 秒窗口内）不触发，避免与 seek 竞态。
   Future<void> _checkStall() async {
     _stallTimer = null;
-    // 卡住自动重载仅用于回放页
-    if (onSeekRequest == null) {
+    if (!autoRecoverEnabled) {
       _stallMonitorUntil = null;
       return;
     }
@@ -1590,10 +1591,9 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
     playerStatus = .playing;
     // 长时间暂停后恢复时检测是否卡住，避免影响正常加载
-    // （仅回放页启用，普通视频不自动重载）
     final pausedAt = _pausedAt;
     _pausedAt = null;
-    if (onSeekRequest != null &&
+    if (autoRecoverEnabled &&
         pausedAt != null &&
         DateTime.now().difference(pausedAt) >= const Duration(seconds: 10)) {
       _stallMonitorUntil = DateTime.now().add(const Duration(minutes: 3));
