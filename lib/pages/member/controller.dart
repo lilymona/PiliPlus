@@ -221,14 +221,12 @@ class MemberController extends CommonDataController<SpaceData, SpaceData?>
 
   /// 探测「这位 UP 有没有直播回放」，只用于决定主页多不多一个标签页。
   ///
-  /// 它和空间信息并发进行，失败或超时一律当作「没有回放」处理，
-  /// 不能因为一个可选的标签页把整页加载拖住或打断。
+  /// 和空间信息并发进行；失败一律当作「没有回放」处理，不让一个可选标签页
+  /// 把整页加载打断。标签页要在首帧之前就拼好，所以这里仍然等它返回——
+  /// 代价是慢网时主页会多等一会儿，与改动前一致。
   Future<Object?> _probeLiveReplay() async {
     try {
-      return await LiveHttp.getLiveReplayList(
-        liveUid: mid,
-        pageSize: 1,
-      ).timeout(const Duration(seconds: 3));
+      return await LiveHttp.getLiveReplayList(liveUid: mid, pageSize: 1);
     } catch (_) {
       return null;
     }
