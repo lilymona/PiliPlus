@@ -119,7 +119,13 @@ class VideoDetailController extends GetxController
   late TabController tabCtr;
 
   // 请求返回的视频信息
-  late PlayUrlModel data;
+  PlayUrlModel? _data;
+  PlayUrlModel get data => _data!;
+  set data(PlayUrlModel value) => _data = value;
+
+  /// 未加载视频详情时的安全读取：复用的页面（如直播回放）从不赋 [data]，
+  /// 直接读 [data] 会抛 LateInitializationError。
+  PlayUrlModel? get dataOrNull => _data;
   final RxBool videoState = false.obs;
 
   /// 播放器配置 画质 音质 解码格式

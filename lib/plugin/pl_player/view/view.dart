@@ -777,11 +777,11 @@ class _PLVideoPlayerState extends State<PLVideoPlayer>
           if (currentVideoQa == null) {
             return const SizedBox.shrink();
           }
-          final PlayUrlModel videoInfo = videoDetailController.data;
-          if (videoInfo.dash == null) {
+          final videoInfo = videoDetailController.dataOrNull;
+          if (videoInfo?.dash == null) {
             return const SizedBox.shrink();
           }
-          final videoFormat = videoInfo.supportFormats!;
+          final videoFormat = videoInfo!.supportFormats!;
           final availableQa = videoInfo.dash!.video!.availableVideoQualities;
           return PopupMenuButton<int>(
             tooltip: '画质',

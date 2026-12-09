@@ -817,11 +817,10 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
           _videoPlayerController!.state.playing) {
         await pause(notify: false);
       }
-      // 加载新资源不算从暂停中恢复
-      _cancelStallTimer();
+      // 换源后上一轮的 seek 兜底不再适用
+      _cancelSeekFallback();
       lastSeekTarget = null;
       _lastSeekAt = null;
-      _pausedAt = null;
 
       if (_playerCount == 0) {
         return;
@@ -1332,6 +1331,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
     final handler = onSeekRequest;
     if (handler != null && await handler(position)) {
+      // 已转由页面按真实时间轴重新取流，本地 seek 的兜底不再需要
+      _cancelSeekFallback();
       return;
     }
     await seekToLocal(position);
@@ -1351,10 +1352,6 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       if (kDebugMode) debugPrint('seek failed: $e');
     }
     _armSeekFallback(position);
-    if (autoRecoverEnabled && playerStatus.isPlaying) {
-      _stallMonitorUntil = DateTime.now().add(const Duration(seconds: 30));
-      _startStallTimer();
-    }
   }
 
   /// 本地 seek 后 2.5 秒内仍没有新帧（core-idle 或位置未前进），
@@ -1369,10 +1366,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     }
     _seekFallbackTimer = Timer(const Duration(milliseconds: 2500), () async {
       _seekFallbackTimer = null;
-      if (seq != _seekFallbackSeq ||
-          _playerCount == 0 ||
-          _isStallReloading ||
-          !playerStatus.isPlaying) {
+      if (seq != _seekFallbackSeq || _playerCount == 0 || !playerStatus.isPlaying) {
         return;
       }
       final player = _videoPlayerController;
@@ -1385,9 +1379,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
           delta >= -const Duration(seconds: 3) &&
           delta <= const Duration(seconds: 5);
       if (landed && !idle) return;
-      // 本次兜底已消费，避免卡住检测再次触发
+      // 本次兜底已消费，避免重复触发
       _seekFallbackSeq++;
-      _cancelStallTimer();
       if (kDebugMode) {
         debugPrint('local seek missed (idle=$idle), falling back to server seek');
       }
@@ -1447,13 +1440,6 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     return lastSeekTarget;
   }
 
-  Timer? _stallTimer;
-  int _stallPosition = 0;
-  double _stallCacheTime = -1;
-  bool _isStallReloading = false;
-  DateTime? _pausedAt;
-  DateTime? _stallMonitorUntil;
-
   Timer? _seekFallbackTimer;
   int _seekFallbackSeq = 0;
 
@@ -1463,19 +1449,6 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   /// 本地解复用器上跳转成功率低，失败后必须换流；普通视频保持原行为，
   /// 避免误触发 reloadVideo 造成黑屏重载。
   bool get autoRecoverEnabled => onSeekRequest != null;
-
-  void _startStallTimer() {
-    _stallTimer?.cancel();
-    _stallPosition = positionInMilliseconds;
-    _stallCacheTime = bufferedAheadSeconds;
-    _stallTimer = Timer(const Duration(seconds: 8), _checkStall);
-  }
-
-  void _cancelStallTimer() {
-    _stallTimer?.cancel();
-    _stallTimer = null;
-    _stallMonitorUntil = null;
-  }
 
   /// 当前流已缓存、但尚未播放的秒数；负数表示暂不可用。
   ///
@@ -1501,78 +1474,11 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     return player.getProperty('core-idle') == 'yes';
   }
 
-  /// 恢复播放时应使用的位置：若当前位置异常停在结尾而跳转目标不在结尾，
-  /// 说明位置已被 EOF 污染，回退到跳转目标
-  Duration _recoverPosition(Duration fallback) {
-    final state = _videoPlayerController?.state;
-    final target = recentSeekTarget;
-    // 回放流是整场时间轴的一段，lastSeekTarget 与原生 duration 不同轴，不能互相比对
-    if (positionOffset > Duration.zero) {
-      return fallback;
-    }
-    if (state == null || target == null || state.duration <= Duration.zero) {
-      return fallback;
-    }
-    final fallbackNearEnd =
-        state.duration - fallback <= const Duration(seconds: 2);
-    final targetNearEnd =
-        state.duration - target <= const Duration(seconds: 2);
-    if (fallbackNearEnd && !targetNearEnd) return target;
-    return fallback;
-  }
-
-  /// 播放异常时的兜底检测：只有位置长时间不前进、缓冲也没有增长时才重载。
-  /// 跳转进行中（12 秒窗口内）不触发，避免与 seek 竞态。
-  Future<void> _checkStall() async {
-    _stallTimer = null;
-    if (!autoRecoverEnabled) {
-      _stallMonitorUntil = null;
-      return;
-    }
-    if (_playerCount == 0 ||
-        !playerStatus.isPlaying ||
-        (_videoPlayerController?.state.completed ?? false)) {
-      _stallMonitorUntil = null;
-      return;
-    }
-    final seekAt = _lastSeekAt;
-    final seekBusy =
-        seekAt != null &&
-        DateTime.now().difference(seekAt) < const Duration(seconds: 12);
-    final cacheTime = bufferedAheadSeconds;
-    final cacheGrew =
-        cacheTime > 0 && _stallCacheTime > 0 && cacheTime > _stallCacheTime + 0.5;
-    if (positionInMilliseconds - _stallPosition >= 500 ||
-        seekBusy ||
-        cacheGrew) {
-      // 仍在推进 / seek 未结束 / 缓冲仍在增长，继续监控
-      _stallPosition = positionInMilliseconds;
-      _stallCacheTime = cacheTime;
-      if (_stallMonitorUntil != null &&
-          DateTime.now().isBefore(_stallMonitorUntil!)) {
-        _startStallTimer();
-      } else {
-        _stallMonitorUntil = null;
-      }
-      return;
-    }
-    if (_isStallReloading) return;
-    _isStallReloading = true;
-    try {
-      if (kDebugMode) {
-        debugPrint('player stalled at ${positionInMilliseconds}ms, reloading');
-      }
-      final future = _reloadPlayer(
-        _recoverPosition(Duration(milliseconds: _stallPosition)),
-      );
-      if (future != null) {
-        await future;
-      }
-    } catch (e) {
-      if (kDebugMode) debugPrint('reload stalled player failed: $e');
-    } finally {
-      _isStallReloading = false;
-    }
+  /// 取消尚未触发的 seek 兜底
+  void _cancelSeekFallback() {
+    _seekFallbackSeq++;
+    _seekFallbackTimer?.cancel();
+    _seekFallbackTimer = null;
   }
 
   /// 播放视频
@@ -1590,21 +1496,10 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     audioSessionHandler?.setActive(true);
 
     playerStatus = .playing;
-    // 长时间暂停后恢复时检测是否卡住，避免影响正常加载
-    final pausedAt = _pausedAt;
-    _pausedAt = null;
-    if (autoRecoverEnabled &&
-        pausedAt != null &&
-        DateTime.now().difference(pausedAt) >= const Duration(seconds: 10)) {
-      _stallMonitorUntil = DateTime.now().add(const Duration(minutes: 3));
-      _startStallTimer();
-    }
   }
 
   /// 暂停播放
   Future<void> pause({bool notify = true, bool isInterrupt = false}) async {
-    _cancelStallTimer();
-    _pausedAt = DateTime.now();
     await _videoPlayerController?.pause();
     playerStatus = .paused;
 
@@ -2048,9 +1943,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       IOSPipHelper.dispose();
     }
     _timer?.cancel();
-    _cancelStallTimer();
-    _seekFallbackTimer?.cancel();
-    _seekFallbackTimer = null;
+    _cancelSeekFallback();
     onReload = null;
     onSeekRequest = null;
     // _position.close();
