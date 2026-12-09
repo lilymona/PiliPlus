@@ -16,6 +16,7 @@ import 'package:PiliPlus/models_new/video/video_detail/episode.dart'
     show BaseEpisodeItem;
 import 'package:PiliPlus/models_new/video/video_detail/stat_detail.dart';
 import 'package:PiliPlus/pages/common/common_intro_controller.dart';
+import 'package:PiliPlus/pages/live_replay_player/replay_timeline.dart';
 import 'package:PiliPlus/pages/video/controller.dart';
 import 'package:PiliPlus/pages/video/widgets/header_control.dart'
     show TimeBatteryMixin;
@@ -62,11 +63,8 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
   Duration? _pendingSeek;
   int _requestId = 0;
 
-  // 整场回放的分段（用于把时间轴位置折算成服务端时间）
-  List<LiveReplayStream> _timelineStreams = const [];
-  Duration _timelineTotal = Duration.zero;
-  // 当前播放流在整场时间轴上的起点
-  Duration _positionOffset = Duration.zero;
+  // 整场回放的时间轴（片段时长、直播时间戳与整场位置的换算）
+  ReplayTimeline _timeline = ReplayTimeline(const []);
 
   // 续播：当前回放的进度存储 key 与写入定时器
   String? _progressKey;
@@ -179,10 +177,11 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
     if (res case Success(:final response)) {
       final streams = _streamsOf(response.list);
       if (streams.isNotEmpty) {
-        final total = _timelineDuration(streams, item) ?? Duration.zero;
-        _timelineStreams = streams;
-        _timelineTotal = total;
-        _positionOffset = Duration.zero;
+        _timeline = ReplayTimeline(
+          streams,
+          fallbackTotalSeconds: item.duration,
+        );
+        final total = _timeline.total;
 
         // 续播：读取该场回放上次保存的位置，从附近的分片重新取流
         final resumeAt = _readSavedPosition(item, total);
@@ -190,7 +189,7 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
         var offset = Duration.zero;
         var seekTo = Duration.zero;
         if (resumeAt != null) {
-          final sessionTime = _sessionTimeOf(resumeAt);
+          final sessionTime = _timeline.sessionTimeOf(resumeAt);
           if (sessionTime != null && sessionTime > startTime) {
             final resumeRes = await LiveHttp.getLiveReplayStream(
               liveUid: widget.mid,
@@ -205,7 +204,7 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
               final resumed = _streamsOf(response.list);
               if (resumed.isNotEmpty) {
                 sourceStreams = resumed;
-                offset = _offsetOfSessionTime(
+                offset = _timeline.offsetOfSessionTime(
                   resumed.first.startTime ?? sessionTime,
                 );
                 var native = resumeAt - offset;
@@ -235,7 +234,7 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
           if (!mounted || requestId != _requestId) {
             return;
           }
-          _positionOffset = offset;
+          _timeline.offset = offset;
           _progressKey = _progressKeyFor(item);
           setState(() {
             _initialized = true;
@@ -289,35 +288,13 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
     return 'edl://!no_chapters;${entries.join(';')}';
   }
 
-  /// 回放的真实可播放时长是各片段时长之和，而不是开播到关播的跨度
-  Duration? _timelineDuration(
-    List<LiveReplayStream> streams,
-    LiveReplayItem item,
-  ) {
-    var seconds = 0;
-    for (final s in streams) {
-      final start = s.startTime;
-      final end = s.endTime;
-      if (start != null && end != null && end > start) {
-        seconds += end - start;
-      }
-    }
-    if (seconds > 0) {
-      return Duration(seconds: seconds);
-    }
-    if (item.duration != null && item.duration! > 0) {
-      return Duration(seconds: item.duration!);
-    }
-    return null;
-  }
-
   /// 拖动进度条后的跳转：目标在当前 demuxer 缓存区间内直接用 mpv 原生 seek，
   /// 区间外（含超出当前 m3u8 覆盖范围）重新取流。
   Future<bool> _handleSeekRequest(Duration position) async {
-    if (!_initialized || _timelineStreams.isEmpty) {
+    if (!_initialized || _timeline.isEmpty) {
       return false;
     }
-    final absolute = _clampPosition(position);
+    final absolute = _timeline.clamp(position);
     // 用户主动拖到开头，清除续播记录
     final key = _progressKey;
     if (key != null && absolute <= const Duration(seconds: 5)) {
@@ -325,7 +302,7 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
     }
     // 相对当前流的原生位置，回拖到当前流起点之前时会是负数，
     // 必须按越界处理（重新取流），不能 clamp 成 0 后又按本地 seek。
-    final rawNative = absolute - _positionOffset;
+    final rawNative = absolute - _timeline.offset;
     final playerState = _player.videoPlayerController?.state;
     final currentNative = playerState?.position ?? Duration.zero;
     // 已缓存但还没播放的秒数（media_kit 的 buffer 是缓存末端的绝对位置，
@@ -360,67 +337,14 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
     return true;
   }
 
-  Duration _clampPosition(Duration position) {
-    if (position < Duration.zero) {
-      return Duration.zero;
-    }
-    if (_timelineTotal > Duration.zero && position > _timelineTotal) {
-      return _timelineTotal;
-    }
-    return position;
-  }
-
-  Duration _nativeOf(Duration absolute) {
-    final native = absolute - _positionOffset;
-    return native < Duration.zero ? Duration.zero : native;
-  }
-
-  /// 整场时间轴位置 -> 该位置的直播时间戳
-  int? _sessionTimeOf(Duration position) {
-    var acc = 0;
-    for (final s in _timelineStreams) {
-      final start = s.startTime;
-      final end = s.endTime;
-      if (start == null || end == null || end <= start) {
-        continue;
-      }
-      final length = end - start;
-      if (position.inSeconds < acc + length) {
-        return start + (position.inSeconds - acc);
-      }
-      acc += length;
-    }
-    return null;
-  }
-
-  /// 直播时间戳 -> 整场时间轴位置，保证 UI 进度与原时间轴对齐
-  Duration _offsetOfSessionTime(int sessionTime) {
-    var acc = 0;
-    for (final s in _timelineStreams) {
-      final start = s.startTime;
-      final end = s.endTime;
-      if (start == null || end == null || end <= start) {
-        continue;
-      }
-      if (sessionTime < start) {
-        return Duration(seconds: acc);
-      }
-      if (sessionTime < end) {
-        return Duration(seconds: acc + (sessionTime - start));
-      }
-      acc += end - start;
-    }
-    return Duration(seconds: acc);
-  }
-
   /// 服务端 seek（兜底）：从目标时间重新取流，新流从头播放，UI 位置按偏移映射
   Future<void> _serverSeek(Duration position) async {
     final item = _currentItem;
     final liveKey = item.liveKey;
     final sessionEnd = item.endTime;
-    final sessionTime = _sessionTimeOf(position);
+    final sessionTime = _timeline.sessionTimeOf(position);
     if (liveKey == null || sessionEnd == null || sessionTime == null) {
-      await _player.seekToLocal(_nativeOf(position));
+      await _player.seekToLocal(_timeline.nativeOf(position));
       return;
     }
     final requestId = _requestId;
@@ -441,7 +365,7 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
       if (res case Success(:final response)) {
         final streams = _streamsOf(response.list);
         if (streams.isNotEmpty) {
-          final offset = _offsetOfSessionTime(
+          final offset = _timeline.offsetOfSessionTime(
             streams.first.startTime ?? sessionTime,
           );
           // 服务端返回的流可能比请求的目标更早开始，需在新流内补一次
@@ -461,7 +385,7 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
             seekTo: targetNative > const Duration(seconds: 1)
                 ? targetNative
                 : null,
-            duration: _timelineTotal > Duration.zero ? _timelineTotal : null,
+            duration: _timeline.total > Duration.zero ? _timeline.total : null,
             lockDuration: true,
             positionOffset: offset,
             isVertical: false,
@@ -470,7 +394,7 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
           if (!mounted || requestId != _requestId) {
             return;
           }
-          _positionOffset = offset;
+          _timeline.offset = offset;
           loaded = true;
           setState(() => _initialized = true);
           // 换流完成后保持控件可见，隐藏交给自动隐藏计时器
@@ -495,7 +419,7 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
     if (!loaded) {
       // 服务端取流失败时退回本地跳转，至少不让进度条卡住
       _player.endSwapLoading();
-      await _player.seekToLocal(_nativeOf(position));
+      await _player.seekToLocal(_timeline.nativeOf(position));
       unawaited(_player.play());
     }
   }
@@ -508,7 +432,7 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
     final native = nativePosition ??
         _player.videoPlayerController?.state.position ??
         Duration.zero;
-    final absolute = _clampPosition(_positionOffset + native);
+    final absolute = _timeline.clamp(_timeline.offset + native);
     await _serverSeek(absolute);
   }
 
@@ -548,7 +472,7 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
     if (!_initialized ||
         _loading ||
         _serverSeeking ||
-        _timelineTotal <= Duration.zero) {
+        _timeline.total <= Duration.zero) {
       return;
     }
     final key = _progressKey;
@@ -557,11 +481,11 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
     }
     final native =
         _player.videoPlayerController?.state.position ?? Duration.zero;
-    final absolute = _positionOffset + native;
+    final absolute = _timeline.offset + native;
     if (absolute <= const Duration(seconds: 5)) {
       return;
     }
-    if (absolute >= _timelineTotal - const Duration(seconds: 3)) {
+    if (absolute >= _timeline.total - const Duration(seconds: 3)) {
       // 播到结尾，清除续播记录
       unawaited(GStorage.localCache.delete(key));
       return;
@@ -629,9 +553,9 @@ class _LiveReplayPlayerPageState extends State<LiveReplayPlayerPage> {
     _lastRecoveryAt = now;
     _lastProgressAt = now;
     _lastWatchPosition = native;
-    final absolute = _clampPosition(_positionOffset + native);
-    if (_timelineTotal > Duration.zero &&
-        absolute >= _timelineTotal - const Duration(seconds: 3)) {
+    final absolute = _timeline.clamp(_timeline.offset + native);
+    if (_timeline.total > Duration.zero &&
+        absolute >= _timeline.total - const Duration(seconds: 3)) {
       // 已播到结尾，视为播完并清除续播记录
       final key = _progressKey;
       if (key != null) {
