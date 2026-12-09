@@ -153,7 +153,6 @@ workflows:
 
     artifacts:
       - PiliPlus_ios_*.ipa
-      - build/ios/archive/*.xcarchive
 
 # mac.yml 的 GitHub Release 步骤需要 token；如需在 tag 构建时同步创建 Release，
 # 在 Codemagic 配置 GITHUB_TOKEN 后取消下面注释：

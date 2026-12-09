@@ -2045,7 +2045,6 @@ class _PLVideoPlayerState extends State<PLVideoPlayer>
                     child: HoldFrameVideo(
                       key: ValueKey(version),
                       controller: controller,
-                      fill: widget.fill,
                       aspectRatio: videoFit.aspectRatio,
                     ),
                   ),

@@ -1,4 +1,5 @@
 import 'package:PiliPlus/common/widgets/dialog/dialog.dart';
+import 'package:PiliPlus/http/live.dart';
 import 'package:PiliPlus/http/loading_state.dart';
 import 'package:PiliPlus/http/user.dart';
 import 'package:PiliPlus/models_new/history/data.dart';
@@ -136,12 +137,31 @@ class HistoryController
   }
 
   @override
-  Future<LoadingState<HistoryData>> customGetData() => UserHttp.historyList(
-    type: type ?? 'all',
-    max: max,
-    viewAt: viewAt,
-    account: account,
-  );
+  Future<LoadingState<HistoryData>> customGetData() async {
+    final res = await UserHttp.historyList(
+      type: type ?? 'all',
+      max: max,
+      viewAt: viewAt,
+      account: account,
+    );
+    // 直播卡片「查看回放」依赖该 UP 的回放可用性缓存。列表落地时就并发预取，
+    // 菜单打开时 getCachedLiveReplayAvailability 已能同步读到结果；
+    // 这样网络请求不落在 item 的 build 里（列表滚动会反复重建）。
+    if (res case Success(:final response)) {
+      _prefetchLiveReplayAvailability(response.list);
+    }
+    return res;
+  }
+
+  void _prefetchLiveReplayAvailability(List<HistoryItemModel>? list) {
+    if (list == null || list.isEmpty) return;
+    for (final item in list) {
+      final authorMid = item.authorMid;
+      if (authorMid != null && item.history.business == 'live') {
+        LiveHttp.fetchLiveReplayAvailability(authorMid);
+      }
+    }
+  }
 
   @override
   void onClose() {

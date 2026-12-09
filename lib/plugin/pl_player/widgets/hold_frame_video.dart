@@ -7,14 +7,12 @@ import 'package:media_kit_video/media_kit_video.dart';
 /// 时返回空组件，画面只剩外层黑底；这里忽略 size 变化，始终保留 Texture，
 /// 并沿用上一帧的有效尺寸，配合 media_kit_video 的保帧补丁即可停住上一帧。
 class HoldFrameVideo extends StatefulWidget {
-  final Color fill;
   final VideoController controller;
   final double? aspectRatio;
   final FilterQuality filterQuality;
 
   const HoldFrameVideo({
     super.key,
-    this.fill = Colors.black,
     required this.controller,
     this.aspectRatio,
     this.filterQuality = FilterQuality.low,

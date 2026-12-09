@@ -1,6 +1,7 @@
 import 'package:PiliPlus/common/style.dart';
 import 'package:PiliPlus/common/widgets/badge.dart';
 import 'package:PiliPlus/common/widgets/flutter/refresh_indicator.dart';
+import 'package:PiliPlus/common/widgets/iina_menu_button.dart';
 import 'package:PiliPlus/common/widgets/image/network_img_layer.dart';
 import 'package:PiliPlus/common/widgets/loading_widget/http_error.dart';
 import 'package:PiliPlus/http/live.dart';
@@ -244,7 +245,7 @@ class _ReplayCard extends StatelessWidget {
                             ),
                           ),
                         ),
-                        _IinaMenuButton(onPlay: onIina),
+                        IinaMenuButton(onPlay: onIina),
                       ],
                     ),
                   ],
@@ -258,37 +259,3 @@ class _ReplayCard extends StatelessWidget {
   }
 }
 
-/// 条目“更多”菜单：仅在安装了 IINA 时显示“在IINA中播放”
-class _IinaMenuButton extends StatelessWidget {
-  const _IinaMenuButton({required this.onPlay});
-
-  final VoidCallback onPlay;
-
-  @override
-  Widget build(BuildContext context) {
-    return FutureBuilder<bool>(
-      future: PageUtils.iinaInstalled,
-      builder: (context, snapshot) {
-        if (snapshot.data != true) {
-          return const SizedBox.shrink();
-        }
-        return PopupMenuButton<int>(
-          tooltip: '更多',
-          padding: EdgeInsets.zero,
-          onSelected: (_) => onPlay(),
-          itemBuilder: (_) => const [
-            PopupMenuItem(value: 0, child: Text('在IINA中播放')),
-          ],
-          child: Padding(
-            padding: const EdgeInsets.all(4),
-            child: Icon(
-              Icons.more_vert,
-              size: 16,
-              color: Theme.of(context).colorScheme.outline,
-            ),
-          ),
-        );
-      },
-    );
-  }
-}
