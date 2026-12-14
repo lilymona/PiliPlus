@@ -1,4 +1,4 @@
-import 'dart:async' show StreamSubscription, Timer;
+import 'dart:async' show StreamSubscription, Timer, unawaited;
 import 'dart:convert' show ascii, utf8;
 import 'dart:io' show Platform;
 import 'dart:math' show max, min;
@@ -788,6 +788,9 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       _processing = true;
       this.isLive = isLive;
       this.positionOffset = positionOffset;
+      // 换流后旧流的「最后稳定进度」不再适用
+      _lastStablePosition = Duration.zero;
+      _pauseStartedAt = null;
       // 只有显式要求时才把传入时长锁为权威值；未传则跟随播放器上报
       _lockedDuration =
           lockDuration && duration != null && duration > Duration.zero
@@ -1147,6 +1150,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       /// playing
       stream.playing.listen((bool playing) {
         if (playing) {
+          _pauseStartedAt = null;
           playerStatus = .playing;
           _stopWakeLockTimer();
           _updatePlaybackState();
@@ -1187,6 +1191,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
           }
 
           makeHeartBeat(-1, type: .completed);
+          _recoverFromFakeEof();
         }
       }),
 
@@ -1209,6 +1214,12 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
           }
 
           this.position.value = posInSeconds;
+
+          // 记录最后稳定进度：停在结尾时用它区分「真播完」和「流失效」
+          if (durationInMilliseconds > 0 &&
+              posInSeconds * 1000 < durationInMilliseconds - 5000) {
+            _lastStablePosition = Duration(seconds: posInSeconds);
+          }
 
           makeHeartBeat(posInSeconds);
         }
@@ -1361,7 +1372,18 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     _seekFallbackTimer?.cancel();
     _seekFallbackTimer = null;
     final seq = ++_seekFallbackSeq;
-    if (!autoRecoverEnabled || onReload == null || !playerStatus.isPlaying) {
+    if (onReload == null ||
+        (!playerStatus.isPlaying && !playerStatus.isCompleted)) {
+      return;
+    }
+    // 普通视频页没有服务端 seek 能力，只校验「是否真落到目标」，
+    // 落空或落到 EOF 时按目标位置重取流。
+    if (!autoRecoverEnabled) {
+      _seekFallbackAttempts = 0;
+      _seekFallbackTimer = Timer(
+        const Duration(seconds: 3),
+        () => _verifySeekLanded(seq, target),
+      );
       return;
     }
     _seekFallbackTimer = Timer(const Duration(milliseconds: 2500), () async {
@@ -1391,6 +1413,75 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         if (kDebugMode) debugPrint('seek fallback reload failed: $e');
       }
     });
+  }
+
+  /// 普通视频页的 seek 校验：3 秒确认是否落位，没落位 5 秒后再确认一次。
+  ///
+  /// 长暂停后 CDN 连接/播放地址失效时，mpv 对一次裸 seek 可能直接走到流末尾
+  /// （EOF）而不是报错，进度条就永久停在结尾、点播放也无效。
+  void _verifySeekLanded(int seq, Duration target) async {
+    _seekFallbackTimer = null;
+    if (seq != _seekFallbackSeq || _playerCount == 0) return;
+    final player = _videoPlayerController;
+    if (player == null) return;
+    final state = player.state;
+    final total = state.duration;
+    if (total <= Duration.zero) return;
+    // 目标本身就在结尾，落到结尾是正常行为
+    if (total - target <= const Duration(seconds: 2)) return;
+    final landed =
+        (state.position - target).abs() <= const Duration(seconds: 3);
+    if (landed && !state.completed) return;
+
+    _seekFallbackAttempts++;
+    // 位置还没更新（仍在重连）时再给一次机会，长暂停后的 seek 迟迟不落位也算失败
+    final staleSeek = _pausedFor >= const Duration(seconds: 10);
+    if (!state.completed && !staleSeek && _seekFallbackAttempts < 2) {
+      _seekFallbackTimer = Timer(
+        const Duration(seconds: 5),
+        () => _verifySeekLanded(seq, target),
+      );
+      return;
+    }
+    if (seq != _seekFallbackSeq) return;
+    _seekFallbackSeq++;
+    await _recoverStream(target, reason: 'seek missed');
+  }
+
+  /// 距离上次暂停的时长；从未暂停或正在播放时为 [Duration.zero]。
+  Duration get _pausedFor => _pauseStartedAt == null
+      ? Duration.zero
+      : DateTime.now().difference(_pauseStartedAt!);
+
+  /// 统一的「流已不可用 → 按指定位置重新取流」入口。
+  ///
+  /// 长暂停后连接失效、seek 落到 EOF、假 EOF 都走这里，并统一限流，
+  /// 避免同一个故障点重复触发多次重载。
+  Future<bool> _recoverStream(Duration position, {required String reason}) async {
+    final reload = onReload;
+    if (reload == null || isLive || _processing) return false;
+    final now = DateTime.now();
+    if (now.difference(_autoReloadWindowStart) > const Duration(minutes: 2)) {
+      _autoReloadWindowStart = now;
+      _autoReloadCount = 0;
+    }
+    if (_autoReloadCount >= 3) return false;
+    final at = _autoReloadAt;
+    if (at != null && now.difference(at) < const Duration(seconds: 15)) {
+      return false;
+    }
+    _autoReloadCount++;
+    _autoReloadAt = now;
+    if (kDebugMode) {
+      debugPrint('recover stream at $position, reason=$reason');
+    }
+    try {
+      await reload(position);
+      return true;
+    } catch (e) {
+      if (kDebugMode) debugPrint('recover stream failed: $e');
+      return false;
+    }
   }
 
   /// 设置用户选择的倍速（作为后续重载/换源恢复的目标）
@@ -1442,6 +1533,31 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
   Timer? _seekFallbackTimer;
   int _seekFallbackSeq = 0;
+  int _seekFallbackAttempts = 0;
+
+  /// 最后一次仍在正常推进的进度，用来判断「停在结尾」是真播完还是流失效。
+  Duration _lastStablePosition = Duration.zero;
+
+  /// 本轮暂停的起点，用于识别长暂停（此时签名流多半已经失效）。
+  DateTime? _pauseStartedAt;
+
+  /// 异常 EOF 自动重取流的限流：30 秒最多一次，2 分钟内最多 3 次。
+  DateTime? _autoReloadAt;
+  DateTime _autoReloadWindowStart = DateTime.now();
+  int _autoReloadCount = 0;
+
+  /// 收到 [PlayerStream.completed] 时判断是不是「假 EOF」。
+  ///
+  /// 暂停过久或分片失效时 mpv 拿不到数据会直接报 EOF，进度一次性跳到结尾。
+  /// 如果最后稳定进度离结尾还远，说明不是真的播完，自动重取流续播——
+  /// 效果等同于手动按 Cmd+R，但不需要用户操作。
+  void _recoverFromFakeEof() {
+    if (isLive) return;
+    final total = durationInMilliseconds;
+    final stable = _lastStablePosition.inMilliseconds;
+    if (total <= 0 || stable <= 0 || total - stable <= 5000) return;
+    unawaited(_recoverStream(_lastStablePosition, reason: 'fake eof'));
+  }
 
   /// 是否启用自动恢复：本地 seek 失败或播放卡住时重新向服务端取流。
   ///
@@ -1491,6 +1607,29 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       await seekTo(Duration.zero);
     }
 
+    // 长时间暂停后旧的签名流多半已经失效，直接续播会卡住并撞 EOF 甩到结尾。
+    // 这里主动重取流从原位置续播，等价于手动按 Cmd+R。
+    final pausedFor = _pausedFor;
+    _pauseStartedAt = null;
+    if (!isLive && !repeat && pausedFor >= const Duration(minutes: 5)) {
+      final recovered = await _recoverStream(
+        positionOffset + Duration(milliseconds: positionInMilliseconds),
+        reason: 'long pause',
+      );
+      if (recovered) return;
+    }
+
+    // 已经停在结尾时 mpv 的 play() 是空操作，必须先跳回去再播。
+    // 若最后稳定进度确实贴着结尾，说明是真播完，从跳转目标/起点重播。
+    if (!isLive && (playerStatus.isCompleted || isCompleted)) {
+      final total = Duration(milliseconds: durationInMilliseconds);
+      final target = total > Duration.zero &&
+              total - _lastStablePosition > const Duration(seconds: 5)
+          ? _lastStablePosition - positionOffset
+          : (recentSeekTarget ?? Duration.zero);
+      await seekToLocal(target.isNegative ? Duration.zero : target);
+    }
+
     await _videoPlayerController?.play();
 
     audioSessionHandler?.setActive(true);
@@ -1500,8 +1639,12 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
   /// 暂停播放
   Future<void> pause({bool notify = true, bool isInterrupt = false}) async {
+    final wasPlaying = playerStatus.isPlaying;
     await _videoPlayerController?.pause();
     playerStatus = .paused;
+    // 只有从播放态转入暂停才算「本轮暂停」的起点，
+    // 避免打开视频时的一次暂停被当成长时间暂停。
+    if (wasPlaying) _pauseStartedAt ??= DateTime.now();
 
     // 主动暂停时让出音频焦点
     if (!isInterrupt) {
