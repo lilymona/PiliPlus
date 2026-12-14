@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:PiliPlus/utils/storage_pref.dart';
 import 'package:collection/collection.dart';
 import 'package:flutter/rendering.dart' show Offset, Size;
@@ -6,8 +8,28 @@ import 'package:screen_retriever/screen_retriever.dart';
 
 const _displayManager = nativeapi.DisplayManager.instance;
 
+/// 与 [Pref.windowSize] 首次运行的默认值保持一致（1180x720）。
+const _fallbackWindowSize = Size(1180.0, 720.0);
+
+/// 老版本在全屏/最大化状态下退出时会把这时的整屏尺寸写进 windowSize，
+/// 启动时如果读到的尺寸已经等于（或超过）屏幕可用区域，回退到默认尺寸。
+Size _resolveWindowSize() {
+  final savedSize = Pref.windowSize;
+  final display = _displayManager.getPrimary();
+  if (display == null) return savedSize;
+  final workArea = display.workArea.toRect();
+  if (savedSize.width >= workArea.width - 1 ||
+      savedSize.height >= workArea.height - 1) {
+    return Size(
+      math.min(_fallbackWindowSize.width, workArea.width),
+      math.min(_fallbackWindowSize.height, workArea.height),
+    );
+  }
+  return savedSize;
+}
+
 nativeapi.Rectangle calcWindowBounds() {
-  final windowSize = Pref.windowSize;
+  final windowSize = _resolveWindowSize();
   final offset = calcWindowPosition(windowSize);
   return nativeapi.Rectangle(
     x: offset.dx,

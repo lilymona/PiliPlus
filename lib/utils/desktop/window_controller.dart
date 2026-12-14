@@ -23,6 +23,7 @@ class WindowController {
 
   final _setting = GStorage.setting;
   bool _isMaximized = false;
+  bool _isFullScreen = false;
   set windowMaximizedPref(bool value) {
     _setting.put(SettingBoxKey.isWindowMaximized, value);
   }
@@ -76,8 +77,10 @@ class WindowController {
       case WindowClosedEvent():
         break;
       case WindowEnteredFullScreenEvent():
+        _isFullScreen = true;
         break;
       case WindowExitedFullScreenEvent():
+        _isFullScreen = false;
         break;
       case WindowCloseRequestedEvent():
         event.request.cancel();
@@ -98,9 +101,14 @@ class WindowController {
     }
   }
 
+  /// 全屏（含播放器触发的原生全屏）/最大化期间的尺寸和位置不能当成常规窗口状态保存，
+  /// 否则在这种状态下退出应用，下次启动会直接以整屏大小打开。
+  bool get _skipPersistBounds => _isFullScreen || _isMaximized;
+
   void onWindowMoved() {
     final window = _window;
     if (window == null) return;
+    if (_skipPersistBounds) return;
     if (PlPlayerController.instance?.updatePipBounds(window) ?? false) {
       return;
     }
@@ -111,6 +119,7 @@ class WindowController {
   void onWindowResized() {
     final window = _window;
     if (window == null) return;
+    if (_skipPersistBounds) return;
     if (PlPlayerController.instance?.updatePipBounds(window) ?? false) {
       return;
     }
