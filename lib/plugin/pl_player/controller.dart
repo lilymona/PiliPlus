@@ -1380,9 +1380,10 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     // 落空或落到 EOF 时按目标位置重取流。
     if (!autoRecoverEnabled) {
       _seekFallbackAttempts = 0;
+      final issuedAt = DateTime.now();
       _seekFallbackTimer = Timer(
         const Duration(seconds: 3),
-        () => _verifySeekLanded(seq, target),
+        () => _verifySeekLanded(seq, target, issuedAt),
       );
       return;
     }
@@ -1419,7 +1420,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   ///
   /// 长暂停后 CDN 连接/播放地址失效时，mpv 对一次裸 seek 可能直接走到流末尾
   /// （EOF）而不是报错，进度条就永久停在结尾、点播放也无效。
-  void _verifySeekLanded(int seq, Duration target) async {
+  void _verifySeekLanded(int seq, Duration target, DateTime issuedAt) async {
     _seekFallbackTimer = null;
     if (seq != _seekFallbackSeq || _playerCount == 0) return;
     final player = _videoPlayerController;
@@ -1429,20 +1430,39 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     if (total <= Duration.zero) return;
     // 目标本身就在结尾，落到结尾是正常行为
     if (total - target <= const Duration(seconds: 2)) return;
+    if (state.completed) {
+      await _onSeekMissed(seq, target);
+      return;
+    }
+    // 跳转成功后会继续正常播放，位置会以当前倍速向前走：
+    // 只能落在 [target-3s, target+已播放时长*倍速+3s] 这个区间里，
+    // 不能拿固定的 ±3s 去比，否则 1x 播放 3 秒后位置刚好到边界，
+    // 1.25x 更是直接超出，普通回退就会被误判成 seek 失败而重载。
+    final elapsed = DateTime.now().difference(issuedAt);
+    final rate = playerStatus.isPlaying
+        ? (state.rate > 0 ? state.rate : 1.0)
+        : 0.0;
+    final maxAhead =
+        elapsed * rate + const Duration(seconds: 3);
+    final delta = state.position - target;
     final landed =
-        (state.position - target).abs() <= const Duration(seconds: 3);
-    if (landed && !state.completed) return;
+        delta >= -const Duration(seconds: 3) && delta <= maxAhead;
+    if (landed) return;
 
     _seekFallbackAttempts++;
-    // 位置还没更新（仍在重连）时再给一次机会，长暂停后的 seek 迟迟不落位也算失败
+    // 长暂停后的 seek 迟迟不落位也算失败，不用等第二次
     final staleSeek = _pausedFor >= const Duration(seconds: 10);
-    if (!state.completed && !staleSeek && _seekFallbackAttempts < 2) {
+    if (!staleSeek && _seekFallbackAttempts < 2) {
       _seekFallbackTimer = Timer(
         const Duration(seconds: 5),
-        () => _verifySeekLanded(seq, target),
+        () => _verifySeekLanded(seq, target, issuedAt),
       );
       return;
     }
+    await _onSeekMissed(seq, target);
+  }
+
+  Future<void> _onSeekMissed(int seq, Duration target) async {
     if (seq != _seekFallbackSeq) return;
     _seekFallbackSeq++;
     await _recoverStream(target, reason: 'seek missed');
