@@ -34,6 +34,9 @@ jobs:
         shell: pwsh
         run: lib/scripts/patch.ps1 macOS
 
+      - name: Patch media_kit_video (hold last frame)
+        run: bash scripts/patch_media_kit_video.sh
+
       - name: Build Mac
         run: flutter build macos --release --dart-define-from-file=pili_release.json --no-pub
 
